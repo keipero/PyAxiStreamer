@@ -52,7 +52,9 @@ class ElectronTransport:
     -----
     中心配列は(nr,nz)、vexは(nr+1,nz)、veyは(nr,nz+1)。deは等方拡散係数 [m²/s]。
     Van Leer（MC制限）移流と拡散を同じ旧密度からNumbaで陽的に更新する。
-    FiPyのVanLeerConvectionTermと同じ再構築式で、検証用のFiPy参照実装はtests/fipy_reference.pyにある。
+    勾配・外挿は座標上の距離で評価し、不等間隔格子でも幾何的に一貫する。
+    軸方向の移流はFiPyのVanLeerConvectionTermと一致する（tests/fipy_reference.py）。
+    半径方向はFiPyの円筒Gauss勾配（一様密度でn/rの偽勾配）を使わない点で異なる。
     気体間Dは調和平均。電極・外端は気体側Dと半セル距離による吸収で、外から供給しない。
     1シミュレーションにつき一度作り、格子と電極形状は計算中に変更しない。
     流出数の累積は受理を判断する呼出側が担当する。
@@ -274,7 +276,7 @@ class ElectronTransport:
             state.ne.ravel(order="F"), self._gas_flat, self._centered,
             *grid.face_ids, grid.low, grid.high, self.low_gas, self.interior,
             grid.area, self._volume, self.advection_rates, self.diffusion_rates,
-            self.boundary_rates, grid.boundary_kind, self._boundary_sources, grid.spacing, dt,
+            self.boundary_rates, grid.boundary_kind, self._boundary_sources, grid.dr, grid.dz, grid.rh, dt,
         )
         if not np.all(np.isfinite(new)) or not np.all(np.isfinite(losses)):
             raise FloatingPointError("nonfinite Numba transport solution or boundary loss")

@@ -66,8 +66,10 @@ class SimulationTests(unittest.TestCase):
         state.ne[:] = [[1., 2.], [3., 4.]]
         state.vex[:] = [[0., 0.], [2., 2.], [2., 2.]]
         losses = ElectronTransport(state, config.delta).step(state, .1)
-        # 軸側の勾配は1。内部面の補正は0.5 * (0.5 - 0.2)。
-        assert_allclose(state.ne, [[.54, 1.14], [7/3 + .02, 3.22]])
+        # 軸側の勾配は隣接差2の半分で1。面値は中心r=0.5から面r=1までの距離0.5で外挿し、
+        # 半時間の移動0.1を引く: 1 + 1*(0.5 - 0.1) = 1.4、2 + 1*(0.5 - 0.1) = 2.4。
+        assert_allclose(state.ne, [[1. - .1*2.8/.5, 2. - .1*4.8/.5],
+                                   [3. + .28/1.5 - .1*12./1.5, 4. + .48/1.5 - .1*16./1.5]])
         self.assertAlmostEqual(losses.sum(), 2.8 * 2*np.pi)
 
     def test_reaction_charge_conservation_and_background(self):

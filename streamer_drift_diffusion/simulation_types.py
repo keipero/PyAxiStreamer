@@ -121,6 +121,22 @@ class SimulationConfig:
     reaction_buffer_height : float, optional
         上端から下向きにこの厚さ [m] の層で、反応・光電離（発光と吸収）・背景電離を止める。
         輸送とイオン移動は続ける。電極胴体が上端を横切る角での人為的な放電を抑える。既定0。
+    analytic_laplace_field : bool, optional
+        Trueなら電場を「双曲線電極の解析Laplace電場（面中心で解析微分）」と
+        「電極・境界電圧0で解いた空間電荷電場」の和とする（Komuroらの φ = φ_L + φ_p）。
+        階段状の電極セルの角で生じるLaplace電場の誤差（25 µm格子で最大約2割）を除く。
+        既定Falseは総電位を直接解く。flux_neumann_boundariesとは併用できない。
+    grid_stretch_ratio : float, optional
+        不等間隔格子で、等間隔帯の外側のセル幅をセルごとに掛ける比（1以上）。
+        2次精度を保つには1.1以下を推奨。既定1は等間隔。
+    radial_uniform_cells : int, optional
+        軸から数えて幅deltaにする半径方向のセル数。その外側nr-n個は等比で広がる。
+        Noneなら半径方向は全て幅delta。領域半径は面座標の和で決まる（nr*deltaとは限らない）。
+    axial_uniform_cells : tuple of int, optional
+        幅deltaにする軸方向セルの番号範囲(start, stop)。start未満は下（z=0）向き、
+        stop以降は上向きに等比で広がる。Noneなら全て幅delta。
+    max_cell_size : float, optional
+        伸張したセル幅の上限 [m]。delta以上。Noneなら上限なし。
 
     Notes
     -----
@@ -183,6 +199,11 @@ class SimulationConfig:
     laplace_flux_boundaries: Literal["none", "outer", "outer_and_top"] = "none"  # 解析Laplace電場で法線電場を固定する外端
     electrode_contact_radius: float | None = None  # 上端で電極電位に固定する半径 [m]。Noneは自動
     reaction_buffer_height: float = 0.0  # 上端の反応停止層の厚さ [m]
+    analytic_laplace_field: bool = False  # 解析Laplace電場＋数値空間電荷電場に分ける
+    grid_stretch_ratio: float = 1.0  # 等間隔帯の外でセル幅をセルごとに何倍にするか（1以上）
+    radial_uniform_cells: int | None = None  # 軸から幅deltaにする半径方向のセル数。Noneは全て等間隔
+    axial_uniform_cells: tuple[int, int] | None = None  # 幅deltaにする軸方向セルの範囲(start, stop)。Noneは全て等間隔
+    max_cell_size: float | None = None  # 伸張したセル幅の上限 [m]。Noneは上限なし
 
 
 def molecular_density(config):

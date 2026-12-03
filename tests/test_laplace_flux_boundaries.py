@@ -114,6 +114,81 @@ class LaplaceFluxBoundaryTests(unittest.TestCase):
         self.assertGreater(np.abs(state.ez_face[:, -1] - top).max(), 1e-3 * np.abs(top).max())
 
 
+class AnalyticLaplaceFieldTests(unittest.TestCase):
+    """φ = φ_L（解析） + φ_p（電極電圧0の数値解）に分けた電場。"""
+
+    def setUp(self):
+        # 電極セル（階段状）を含む領域。先端の1 mm上まで。
+        self.config = SimulationConfig(nr=40, nz=60, delta=25e-6, electrode_gap=1e-3,
+                                       cathode_radius=2e-4, voltage=1000., nmax=0.,
+                                       background_ionization=0., laplace_flux_boundaries="outer",
+                                       analytic_laplace_field=True)
+        self.state = initialize_simulation(self.config)
+        self.assertFalse(self.state.gas_mask.all())
+
+    def field(self, state, config, rho):
+        state.poisson.solve(rho, config.voltage)
+        calculate_electric_field(state, config, voltage=config.voltage)
+        return state.er_face.copy(), state.ez_face.copy(), state.abs_e.copy(), state.phi.copy()
+
+    def test_gradient_matches_finite_difference(self):
+        from streamer_drift_diffusion.electrostatics import laplace_field_gradient
+        c = self.config
+        for r, z in ((0., 4e-4), (1e-4, 9e-4), (3e-4, 2e-4), (8e-4, 6e-4)):
+            h = 1e-9
+            phi = lambda rr, zz: hyperbolic_curve(1., c.cathode_radius, c.electrode_gap, rr, zz)
+            fz = (phi(r, z + h) - phi(r, z - h)) / (2 * h)
+            fr = (phi(r + h, z) - phi(r - h, z)) / (2 * h) if r > 0 else 0.
+            gr, gz = laplace_field_gradient(c, r, z)
+            assert_allclose([gr, gz], [fr, fz], rtol=1e-5, atol=1e-6 * abs(fz))
+
+    def test_charge_free_field_is_analytic_at_electrode_surface(self):
+        # 空間電荷がなければ、電極に接するセルでも解析Laplace電場そのもの（階段の角の誤差がない）
+        state, config = self.state, self.config
+        _, _, abs_e, phi = self.field(state, config, np.zeros(state.ne.shape))
+        scale = molecular_density(config) * 1e-21
+        from streamer_drift_diffusion.electrostatics import laplace_field_gradient
+        gas = state.gas_mask
+        surface = gas & ~np.roll(gas, -1, axis=1)
+        surface[:, -1] = False
+        ratios = []
+        for i, j in zip(*np.nonzero(surface[:12])):
+            gr, gz = laplace_field_gradient(config, state.rh[i], state.zh[j])
+            ratios.append(abs_e[i, j] / (config.voltage * np.hypot(gr, gz) / scale))
+        self.assertLess(max(abs(np.array(ratios) - 1.)), .05)
+        direct = initialize_simulation(replace(config, analytic_laplace_field=False))
+        _, _, direct_e, _ = self.field(direct, config, np.zeros(state.ne.shape))
+        direct_ratio = direct_e[surface[:12].nonzero()] / abs_e[surface[:12].nonzero()]
+        self.assertGreater(np.abs(direct_ratio - 1.).max(), .1)  # 総電位を直接解くと階段の誤差が残る
+        exact = np.array([[hyperbolic_curve(config.voltage, config.cathode_radius, config.electrode_gap, r, z)
+                           for z in state.zh] for r in state.rh])
+        assert_allclose(phi[gas], exact[gas], rtol=0, atol=1e-9 * config.voltage)
+
+    def test_space_charge_part_equals_zero_voltage_solution(self):
+        # 分割した電場から解析Laplace電場を引くと、電圧0で総電位を直接解いた電場に一致する
+        state, config = self.state, self.config
+        rho = np.zeros(state.ne.shape)
+        rho[:8, 10:25] = 1e8
+        er0, ez0, _, _ = self.field(state, config, np.zeros(state.ne.shape))  # 解析Laplace電場だけ
+        er, ez, _, phi = self.field(state, config, rho)
+        zero = replace(config, analytic_laplace_field=False, voltage=0.)
+        direct = initialize_simulation(zero)
+        direct.poisson.solve(rho, 0.)
+        calculate_electric_field(direct, zero, voltage=0.)
+        self.assertGreater(np.abs(er - er0).max(), 0.)
+        assert_allclose(er - er0, direct.er_face, rtol=1e-9, atol=1e-9 * np.abs(direct.er_face).max())
+        assert_allclose(ez - ez0, direct.ez_face, rtol=1e-9, atol=1e-9 * np.abs(direct.ez_face).max())
+        gas = state.gas_mask
+        assert_allclose(phi[gas] - config.voltage * state.poisson.laplace_cells[gas],
+                        state.poisson.space_charge_potential[gas], rtol=0, atol=1e-12 * config.voltage)
+        self.assertTrue(np.all(phi[~gas] == config.voltage))
+
+    def test_exclusive_with_flux_neumann(self):
+        with self.assertRaises(ValueError):
+            initialize_simulation(replace(self.config, laplace_flux_boundaries="none",
+                                          flux_neumann_boundaries=True))
+
+
 class ReactionBufferTests(unittest.TestCase):
     def test_buffer_cells_have_no_reactions_or_photoionization(self):
         config = SimulationConfig(nr=6, nz=10, delta=1e-4, electrode_gap=1e-3, cathode_radius=1e-4,

@@ -3,8 +3,74 @@ import numpy as np
 from scipy.sparse import coo_matrix
 
 
+def _axis_coordinates(count, delta, uniform, ratio, cap):
+    """1方向の面座標・セル中心・セル幅を返す。
+
+    uniform=(start, stop)のセルは幅delta。start未満は下向き、stop以降は上向きに
+    セルごとにratio倍（cap以下）で広げる。等間隔部分は面i*delta・中心(i+.5)*deltaを
+    そのまま使い、従来の等間隔格子と同じ浮動小数点値にする。
+    """
+    start, stop = uniform
+    widths = np.full(count, float(delta))
+    for k in range(start - 1, -1, -1):
+        widths[k] = widths[k + 1]*ratio
+    for k in range(stop, count):
+        widths[k] = widths[k - 1]*ratio
+    if cap is not None:
+        np.minimum(widths, cap, out=widths)
+    faces = np.concatenate(([0.], np.cumsum(widths)))
+    centers = .5*(faces[:-1] + faces[1:])
+    band = np.arange(start, stop)
+    origin = faces[start] if start else 0.
+    faces[start:stop + 1] = origin + np.arange(stop - start + 1)*delta
+    centers[band] = origin + (band - start + .5)*delta
+    if stop < count:
+        faces[stop + 1:] = faces[stop] + np.cumsum(widths[stop:])
+        centers[stop:] = .5*(faces[stop:-1] + faces[stop + 1:])
+    return faces, centers, widths
+
+
+def face_coordinates(config):
+    """設定から半径・軸方向の(面座標, セル中心, セル幅)を返す。
+
+    Parameters
+    ----------
+    config : SimulationConfig
+        nr・nz・delta・grid_stretch_ratio・radial_uniform_cells・
+        axial_uniform_cells・max_cell_sizeを使う。
+
+    Returns
+    -------
+    tuple
+        ((r_faces, rh, dr), (z_faces, zh, dz))。面座標は長さn+1で0から始まる [m]。
+
+    Notes
+    -----
+    radial_uniform_cellsがNoneなら半径方向は全て等間隔。整数nなら軸から
+    n個のセルが幅deltaで、その外側はセルごとにgrid_stretch_ratio倍に広がる。
+    axial_uniform_cellsは(start, stop)で、その範囲のセルが幅delta、
+    下側（z=0向き）と上側へそれぞれ等比で広がる。Noneなら全て等間隔。
+
+    Examples
+    --------
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> config = SimulationConfig(nr=4, nz=3, delta=1., grid_stretch_ratio=2.,
+    ...                           radial_uniform_cells=2)
+    >>> (r_faces, rh, dr), (z_faces, zh, dz) = face_coordinates(config)
+    >>> r_faces.tolist(), dr.tolist(), z_faces.tolist()
+    ([0.0, 1.0, 2.0, 4.0, 8.0], [1.0, 1.0, 2.0, 4.0], [0.0, 1.0, 2.0, 3.0])
+    """
+    ratio, cap = config.grid_stretch_ratio, config.max_cell_size
+    radial = config.radial_uniform_cells
+    axial = config.axial_uniform_cells
+    radial = (0, config.nr) if radial is None else (0, int(radial))
+    axial = (0, config.nz) if axial is None else tuple(int(k) for k in axial)
+    return (_axis_coordinates(config.nr, config.delta, radial, ratio, cap),
+            _axis_coordinates(config.nz, config.delta, axial, ratio, cap))
+
+
 class CylindricalGrid:
-    """軸対称r-zの等間隔構造格子と、全処理で共有する面情報を生成する。
+    """軸対称r-zの構造格子（等間隔または等比伸張）と、全処理で共有する面情報を生成する。
 
     Parameters
     ----------
@@ -18,7 +84,17 @@ class CylindricalGrid:
     n_cells, n_faces : int
         セル数と全面数。
     spacing : float
-        両方向共通のセル幅 [m]。
+        最小（等間隔部分）のセル幅delta [m]。
+    uniform : bool
+        全セルが幅spacingの等間隔格子か。
+    r_faces, z_faces : ndarray
+        各方向の面座標（長さnr+1, nz+1）[m]。
+    dr, dz : ndarray
+        各方向のセル幅 [m]。
+    radius, height : float
+        領域の半径・高さ（最後の面座標）[m]。
+    half_low, half_high : ndarray, shape (nfaces,)
+        面から低い・高い座標側のセル中心までの距離 [m]。領域外の側は存在する側の値。
     volume : ndarray, shape (nr, nz)
         2πを省略したセル体積 [m³]。
     area : ndarray, shape (nfaces,)
@@ -80,9 +156,11 @@ class CylindricalGrid:
         self.shape, self.spacing = (nr, nz), d
         self.n_cells, n_axial = nr*nz, nr*(nz+1)
         self.n_faces = n_axial + (nr+1)*nz
-        self.r, self.z = np.arange(nr)*d, np.arange(nz)*d
-        self.rh, self.zh = (np.arange(nr)+.5)*d, (np.arange(nz)+.5)*d
-        self.volume = np.repeat(self.rh[:, None]*(d*d), nz, axis=1)
+        (self.r_faces, self.rh, self.dr), (self.z_faces, self.zh, self.dz) = face_coordinates(config)
+        self.r, self.z = self.r_faces[:-1], self.z_faces[:-1]
+        self.radius, self.height = float(self.r_faces[-1]), float(self.z_faces[-1])
+        self.uniform = bool(np.all(self.dr == d) and np.all(self.dz == d))
+        self.volume = self.rh[:, None]*(self.dr[:, None]*self.dz[None, :])
         i, j = np.arange(nr+1)[:, None], np.arange(nz)[None, :]
         radial = n_axial + i + (nr+1)*j
         k, m = np.arange(nr)[:, None], np.arange(nz+1)[None, :]
@@ -97,7 +175,17 @@ class CylindricalGrid:
         self.directions = np.zeros((2, self.n_faces))
         self.directions[0, radial], self.directions[1, axial] = 1., 1.
         self.area = np.empty(self.n_faces)
-        self.area[radial], self.area[axial] = np.broadcast_to(i*d*d, radial.shape), self.rh[:, None]*d
+        self.area[radial] = self.r_faces[:, None]*self.dz[None, :]
+        self.area[axial] = np.broadcast_to((self.rh*self.dr)[:, None], axial.shape)
+        # 面の両側セルの中心から面までの距離。領域外の側には存在する側の値を補う。
+        self.half_low, self.half_high = np.empty(self.n_faces), np.empty(self.n_faces)
+        for ids, width, count in ((radial, self.dr, nr), (axial, self.dz, nz)):
+            index = np.arange(count + 1)
+            lower = .5*width[np.clip(index - 1, 0, count - 1)]
+            upper = .5*width[np.clip(index, 0, count - 1)]
+            shape = (-1, 1) if ids is radial else (1, -1)
+            self.half_low[ids] = np.broadcast_to(lower.reshape(shape), ids.shape)
+            self.half_high[ids] = np.broadcast_to(upper.reshape(shape), ids.shape)
         exterior = ~(self.valid_low & self.valid_high)
         self.boundary_kind = np.where(exterior, 2, 0)
         self.boundary_kind[axial[:, 0]] = 1
@@ -237,12 +325,13 @@ class CylindricalGrid:
         Returns
         -------
         ndarray, shape (nfaces,)
-            気体間はspacing、それ以外はspacing/2 [m]。
+            気体間は両セル中心の間隔、それ以外は気体側セルの半幅 [m]。
+            等間隔格子ではspacingとspacing/2。
 
         Notes
         -----
         気体－電極・外部境界では、気体中心から境界面までの半セル距離になる。
-        金属間や対称軸にも補助値spacing/2を返すが、物理流束はマスク・面積0で無効にする。
+        金属間や対称軸にも補助値（高い座標側の半幅）を返すが、物理流束はマスク・面積0で無効にする。
 
         Examples
         --------
@@ -256,7 +345,9 @@ class CylindricalGrid:
         >>> bool(np.allclose(distances[grid.interior(state.gas_mask)], config.delta))
         True
         """
-        return np.where(self.interior(gas), self.spacing, self.spacing/2)
+        low, high = self.adjacent(gas)
+        return np.where(low & high, self.half_low + self.half_high,
+                        np.where(low, self.half_low, self.half_high))
 
 
     def sum_faces(self, low_values, high_values=None):
@@ -382,6 +473,6 @@ def initialize_grid(config):
     gas = (grid.zh[None, :]/config.electrode_gap)**2 - grid.rh[:, None]**2 / (
         config.cathode_radius*config.electrode_gap) < 1.
     return dict(grid=grid, r=grid.r, z=grid.z, rh=grid.rh, zh=grid.zh,
-                dr=np.full(config.nr, config.delta), dz=np.full(config.nz, config.delta),
+                dr=grid.dr, dz=grid.dz,
                 volume=grid.volume, sr=grid.areas[0][:-1], sz=grid.areas[1][:, :-1],
                 gas_mask=gas, electron_losses=np.zeros(3))

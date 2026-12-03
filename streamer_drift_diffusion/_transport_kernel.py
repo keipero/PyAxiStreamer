@@ -53,24 +53,14 @@ def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
 @njit(cache=True)
 def face_fluxes(old, centered, radial, axial, low, high, low_gas,
                 interior, area, volume, advection, diffusion, absorption,
-                boundary_sources, spacing, dt):
-    """正の座標方向を正とする、面積を掛けた電子流束を返す。"""
-    nr, nz = radial.shape[0] - 1, axial.shape[1] - 1
-    # FiPyと同じ、面の算術平均と面積から求めるGauss勾配。
-    gradient = np.zeros((2, old.size))
-    for j in range(nz):
-        for i in range(nr):
-            cell = i + nr*j
-            density = old[cell]
-            if centered[0, cell]:
-                lower = .5*(density + old[cell-1])*area[radial[i, j]]
-                upper = .5*(density + old[cell+1])*area[radial[i+1, j]]
-                gradient[0, cell] = (upper - lower)/volume[cell]
-            if centered[1, cell]:
-                lower = .5*(density + old[cell-nr])*area[axial[i, j]]
-                upper = .5*(density + old[cell+nr])*area[axial[i, j+1]]
-                gradient[1, cell] = (upper - lower)/volume[cell]
+                boundary_sources, width_r, width_z, rh, dt):
+    """正の座標方向を正とする、面積を掛けた電子流束を返す。
 
+    移流はMC制限のMUSCLで、勾配・外挿は座標上の距離で評価する（不等間隔・円筒でも
+    幾何的に一貫）。面値は風上セル中心から面までの距離と半時間の移動距離で外挿する。
+    """
+    nr = radial.shape[0] - 1
+    n_axial = axial.size
     flux = np.zeros(area.size)
     for face in range(area.size):
         if interior[face]:
@@ -79,23 +69,35 @@ def face_fluxes(old, centered, radial, axial, low, high, low_gas,
             flow = advection[face]
             flux[face] = -diffusion[face]*difference
             if flow != 0.:
-                donor = left if flow > 0. else right
-                direction = 1. if flow > 0. else -1.
-                # Fortran順の隣接差は半径方向で1、軸方向でnr。
-                axis = 0 if right - left == 1 else 1
-                downwind = direction*difference/spacing
+                # 面番号は軸方向面が先、半径面が後。Fortran順の隣接差は半径で1、軸方向でnr。
+                axis = 0 if face >= n_axial else 1
+                step = 1 if axis == 0 else nr
+                if flow > 0.:
+                    donor, other, upwind, direction = left, right, left - step, 1.
+                else:
+                    donor, other, upwind, direction = right, left, right + step, -1.
+                if axis == 0:
+                    w_donor, w_other = width_r[donor % nr], width_r[other % nr]
+                else:
+                    w_donor, w_other = width_z[donor // nr], width_z[other // nr]
+                # 勾配は流れ方向の微分。風上→donor→otherは常に流れの向きに並ぶ。
+                h_down = .5*(w_donor + w_other)
+                downwind = direction*difference/h_down
                 slope = downwind
                 if centered[axis, donor]:
-                    upwind = 2.*direction*gradient[axis, donor] - downwind
+                    w_up = width_r[upwind % nr] if axis == 0 else width_z[upwind // nr]
+                    h_up = .5*(w_donor + w_up)
+                    up = (old[donor] - old[upwind])/h_up
+                    central = (old[other] - old[upwind])/(h_up + h_down)
                     slope = 0.
-                    if (upwind > 0. and downwind > 0.) or (upwind < 0. and downwind < 0.):
-                        magnitude = min(2.*abs(upwind), 2.*abs(downwind),
-                                        .5*(abs(upwind) + abs(downwind)))
-                        slope = magnitude if upwind > 0. else -magnitude
+                    if (up > 0. and downwind > 0.) or (up < 0. and downwind < 0.):
+                        magnitude = min(2.*abs(up), 2.*abs(downwind), abs(central))
+                        slope = magnitude if up > 0. else -magnitude
                 elif axis == 0 and donor % nr == 0:
-                    slope *= .5
+                    # 軸対称な二次分布 a+b·r² では、最初の中心の勾配は隣接差分の2r0/(r0+r1)倍。
+                    slope *= 2.*rh[0]/(rh[0] + rh[1])
                 center = old[donor]
-                density = center + .5*slope*(volume[donor] - dt*abs(flow))/area[face]
+                density = center + slope*.5*(w_donor - dt*abs(flow)/area[face])
                 density = min(max(density, 0.), MAX_FACE_RATIO*center)
                 flux[face] += flow*density
         elif absorption[face] != 0.:
@@ -114,11 +116,11 @@ def face_fluxes(old, centered, radial, axial, low, high, low_gas,
 @njit(cache=True)
 def transport_update(old, gas, centered, radial, axial, low, high, low_gas,
                      interior, area, volume, advection, diffusion, absorption,
-                     boundary_kind, boundary_sources, spacing, dt):
+                     boundary_kind, boundary_sources, width_r, width_z, rh, dt):
     """旧密度から新密度と、境界を通過した符号付き電子数を返す。"""
     flux = face_fluxes(old, centered, radial, axial, low, high, low_gas,
                        interior, area, volume, advection, diffusion, absorption,
-                       boundary_sources, spacing, dt)
+                       boundary_sources, width_r, width_z, rh, dt)
     losses = np.zeros(3)
     for face in range(area.size):
         if not interior[face]:

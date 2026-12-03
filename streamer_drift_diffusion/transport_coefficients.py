@@ -75,7 +75,7 @@ def electron_mobility(field, config):
     return mobility * (3.74e24 / molecular_density(config))
 
 
-def _tangential_faces(values, gas, axis, interior):
+def _tangential_faces(values, gas, axis, interior, widths=None):
     """中心の接線電場を指定方向の全面へ補間する。
 
     Parameters
@@ -88,6 +88,8 @@ def _tangential_faces(values, gas, axis, interior):
         面の法線方向。0はr面、1はz面。
     interior : ndarray of bool
         共有格子が判定した気体間の全面マスク。axis=0では(nr+1,nz)、1では(nr,nz+1)。
+    widths : ndarray, optional
+        axis方向のセル幅 [m]。不等間隔なら半幅で線形補間する。Noneは等間隔。
 
     Returns
     -------
@@ -96,7 +98,7 @@ def _tangential_faces(values, gas, axis, interior):
 
     Notes
     -----
-    気体間は隣接中心の平均、金属面は0。軸の接線成分は偶対称、接地面は0。
+    気体間は隣接中心の線形補間（等間隔では平均）、金属面は0。軸の接線成分は偶対称、接地面は0。
     外周・上端は気体2点から外挿し、隣が金属なら1点値を用いる。
     法線成分はこの補間で求めず、電位と境界値から直接計算する。
 
@@ -114,10 +116,19 @@ def _tangential_faces(values, gas, axis, interior):
     values, gas = np.moveaxis(values, axis, 0), np.moveaxis(gas, axis, 0)
     interior = np.moveaxis(interior, axis, 0)
     result = np.zeros((values.shape[0] + 1, *values.shape[1:]))
-    result[1:-1] = np.where(interior[1:-1], .5*(values[:-1]+values[1:]), 0.)
+    shape = (-1,) + (1,)*(values.ndim - 1)
+    if widths is None or np.all(widths == widths[0]):
+        result[1:-1] = np.where(interior[1:-1], .5*(values[:-1]+values[1:]), 0.)
+        extrapolated = 1.5*values[-1]-.5*values[-2]
+    else:
+        # 面は両セル中心の間にあり、中心から面までの距離（半幅）で線形補間する。
+        low, high = (.5*widths[:-1]).reshape(shape), (.5*widths[1:]).reshape(shape)
+        result[1:-1] = np.where(interior[1:-1], (values[:-1]*high + values[1:]*low)/(low + high), 0.)
+        slope = (values[-1]-values[-2])/(.5*(widths[-1] + widths[-2]))
+        extrapolated = values[-1] + .5*widths[-1]*slope
     if axis == 0:
         result[0] = values[0]  # r=0で軸方向成分は偶対称。
-    result[-1] = np.where(gas[-2], 1.5*values[-1]-.5*values[-2], values[-1]) * gas[-1]
+    result[-1] = np.where(gas[-2], extrapolated, values[-1]) * gas[-1]
     return np.moveaxis(result, 0, axis)
 
 
@@ -162,8 +173,9 @@ def calculate_transport_coefficients(state, config):
     (0.0, 0.0, 0.0)
     """
     interior = state.grid.split_faces(state.grid.interior(state.gas_mask))
-    radial = np.hypot(state.er_face, _tangential_faces(state.ey, state.gas_mask, 0, interior[0]))
-    axial = np.hypot(_tangential_faces(state.ex, state.gas_mask, 1, interior[1]), state.ez_face)
+    grid = state.grid
+    radial = np.hypot(state.er_face, _tangential_faces(state.ey, state.gas_mask, 0, interior[0], grid.dr))
+    axial = np.hypot(_tangential_faces(state.ex, state.gas_mask, 1, interior[1], grid.dz), state.ez_face)
     density = molecular_density(config)
     table = state.chemistry
     if table is None or table.swarm is None:

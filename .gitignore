@@ -11,3 +11,6 @@ figures/
 
 # Independent numerical diagnostics and generated artifacts
 /diagnostics_20261029/
+
+# Benchmark run outputs
+benchmarks/*/out/

@@ -67,7 +67,17 @@ state = run_simulation(config, write_output=False, verbose=False)
 ## 数値モデル
 
 - 電位・密度はセル中心、法線電場・電子速度は全セル面に置くスタガード配置です。
-- `state.grid`がNumPyの等間隔円筒格子で、面の隣接セル、面積・体積、境界区分、距離と有限体積行列の組立を管理します。面番号はFiPyの`CylindricalGrid2D`と同じです。
+- `state.grid`がNumPyの円筒格子で、面の隣接セル、面積・体積、境界区分、距離と有限体積行列の組立を管理します。面番号はFiPyの`CylindricalGrid2D`と同じです。
+- 格子は既定で幅`delta`の等間隔です。不等間隔（等比伸張）にするには次を指定します。等間隔帯は従来と同じ浮動小数点値になり、伸張部は面座標の和で領域の半径・高さが決まります（`nr*delta`とは限りません）。
+
+| 設定 | 意味 |
+|---|---|
+| `grid_stretch_ratio` | 等間隔帯の外でセル幅をセルごとに掛ける比（1以上、2次精度のため1.1以下を推奨）。既定1 |
+| `radial_uniform_cells` | 軸から幅`delta`にする半径方向セル数。その外側は等比で広がる。`None`は全て等間隔 |
+| `axial_uniform_cells` | 幅`delta`にする軸方向セル範囲`(start, stop)`。下側（z=0向き）と上側へ等比で広がる。`None`は全て等間隔 |
+| `max_cell_size` | 伸張したセル幅の上限 [m]。`None`は上限なし |
+
+- 面とセル中心の距離・面積・体積は面座標から求め、Poisson・光電離・拡散は「面積/中心間距離」、電場は電位差/中心間距離、接線電場は半幅による線形補間で評価します。
 - 密度・電位・中心電場は`(nr,nz)`、半径面は`(nr+1,nz)`、軸方向面は`(nr,nz+1)`です。
 - 座標はm、密度はm⁻³、電位はV、換算電場Ex/Ey/absEはTd、速度はm/sです。
 - 電極は`gas_mask=False`のセルによる階段状近似です。先端位置は`electrode_gap`、形状は`cathode_radius`で設定します。
@@ -88,6 +98,7 @@ state = run_simulation(config, write_output=False, verbose=False)
 | `laplace_flux_boundaries` | `"outer"` は外周、`"outer_and_top"` は上端も、法線電場を解析Laplace電場に固定する（空間電荷による電位は同次Neumann）。既定 `"none"` は解析電位のDirichlet。空間電荷が近づくと、Dirichletの外周には電場が集中する。 |
 | `electrode_contact_radius` | `"outer_and_top"` で、上端のうち電極電位に固定する軸付近の半径 [m]。既定は上端の1セル上での双曲線電極の半径。 |
 | `reaction_buffer_height` | 上端からこの厚さ [m] で反応・光電離・背景電離を止める。電極胴体が上端を横切る角での暴走を抑える。 |
+| `analytic_laplace_field` | `true` で電場を「双曲線電極の解析Laplace電場（面中心で解析微分）＋電極電圧0で解いた空間電荷電場」に分ける（Komuroらの φ = φ_L + φ_p）。総電位を直接解くと、階段状の電極セルの角でLaplace電場が最大約2割ずれ、先端から外れた位置で早く着火する。 |
 | `initial_uniform_density` | 気体全域に一様に置く準中性の初期電子密度 [m⁻³]（Komuroらは5e9）。Gaussian種に加える。 |
 
 上端を針先端の高さに置く（`nz*delta = electrode_gap`）と電極セルはなくなり、上端の電位が電極の代わりになります。
@@ -115,7 +126,7 @@ python -m streamer_drift_diffusion --poisson-tolerance=1e-10 --t-end=0 --no-outp
 ### 電子輸送と反応
 
 `ElectronTransport`は同じ格子上でVan Leer（MC制限）移流と陽的拡散の面流束を計算し、セルの収支から密度を直接更新します。
-Numbaカーネルは単一スレッドで動作し、初回にJITコンパイルします。再構築式はFiPyの`VanLeerConvectionTerm`と同じで、FiPyによる参照実装`tests/fipy_reference.py`の`FiPyElectronTransport`と丸め誤差の範囲で一致することをテストで確認します。
+Numbaカーネルは単一スレッドで動作し、初回にJITコンパイルします。MUSCLの勾配と面値の外挿は座標上の距離（流れ方向の微分、風上セル中心から面までの距離）で評価し、不等間隔・円筒格子でも幾何的に一貫します。軸方向の移流はFiPyの`VanLeerConvectionTerm`（参照実装`tests/fipy_reference.py`）と丸め誤差の範囲で一致します。半径方向はFiPyの円筒Gauss勾配（一様密度でもn/rの偽勾配が出る）と体積/面積による外挿距離を使わないため異なり、座標から直接組み立てた独立の参照実装`tests/muscl_reference.py`と一致することを確認します。
 気体セル間では、電極・外端近傍の勾配を気体側の片側差分で求め、軸近傍の半径方向勾配には軸対称性を反映します。
 移流の再構築面密度は旧セル密度の0～2倍に制限し、合算CFL上限にはこの流出上界を使います。
 気体間のDは調和平均、電極・外部境界は気体側Dと半セル距離で吸収します。外からの流入・電子放出は含めません。

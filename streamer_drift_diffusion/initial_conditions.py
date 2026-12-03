@@ -82,6 +82,22 @@ def validate_config(config):
         raise ValueError("laplace_flux_boundaries must be none, outer or outer_and_top")
     if config.flux_neumann_boundaries and config.laplace_flux_boundaries != "none":
         raise ValueError("flux_neumann_boundaries and laplace_flux_boundaries are exclusive")
+    if config.flux_neumann_boundaries and config.analytic_laplace_field:
+        raise ValueError("flux_neumann_boundaries and analytic_laplace_field are exclusive")
+    ratio = config.grid_stretch_ratio
+    if not isinstance(ratio, Real) or isinstance(ratio, bool) or not math.isfinite(ratio) or ratio < 1.:
+        raise ValueError("grid_stretch_ratio must be finite and >= 1")
+    cells = config.radial_uniform_cells
+    if cells is not None and (isinstance(cells, bool) or int(cells) != cells or not 1 <= cells <= config.nr):
+        raise ValueError("radial_uniform_cells must be an integer in [1, nr]")
+    band = config.axial_uniform_cells
+    if band is not None:
+        if (len(band) != 2 or any(isinstance(k, bool) or int(k) != k for k in band)
+                or not 0 <= band[0] < band[1] <= config.nz):
+            raise ValueError("axial_uniform_cells must be (start, stop) with 0 <= start < stop <= nz")
+    cap = config.max_cell_size
+    if cap is not None and (not math.isfinite(cap) or cap < config.delta):
+        raise ValueError("max_cell_size must be finite and >= delta [m]")
     uniform = config.initial_uniform_density
     if not isinstance(uniform, Real) or isinstance(uniform, bool) or not math.isfinite(uniform) or uniform < 0.:
         raise ValueError("initial_uniform_density must be finite and nonnegative [m^-3]")
@@ -166,7 +182,7 @@ def initialize_simulation(config=None):
         for name, charge in charges.items()
         if name != "ne" and (config.positive_ion_mobility if charge > 0 else config.negative_ion_mobility) > 0.)
     arrays['reaction_mask'] = arrays['gas_mask'] & (
-        arrays['zh'][None, :] < config.nz*config.delta - config.reaction_buffer_height)
+        arrays['zh'][None, :] < arrays['grid'].height - config.reaction_buffer_height)
     for field in fields(SimulationState):
         if field.name not in arrays:
             arrays[field.name] = np.zeros((config.nr, config.nz), dtype=np.float64)

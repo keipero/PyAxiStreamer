@@ -32,14 +32,12 @@ reactions:
     reactants: {Electron: 1, O2: 1}
     products: {O-: 1, O: 1}
     rate: {collision: {kind: ATTACHMENT, target: O2, product: O-+O}}
-  # C47 is normalized to the gas density; the 1.5D default third body is the total gas.
+  # C47 is the density-normalized pure-O2 three-body attachment.  The third body is O2 only,
+  # as in Komuro et al. 2013 (R20, e + O2 + O2 -> O2- + O2).  Using the total gas instead
+  # (adding e + O2 + N2 with the same coefficient) raises the attachment about fivefold.
   - id: ATT3_O2
     reactants: {Electron: 1, O2: 2}
     products: {O2-: 1, O2: 1}
-    rate: {collision: {kind: ATTACHMENT, target: O2, product: O2-, density_normalized_cm3: true}}
-  - id: ATT3_N2
-    reactants: {Electron: 1, O2: 1, N2: 1}
-    products: {O2-: 1, N2: 1}
     rate: {collision: {kind: ATTACHMENT, target: O2, product: O2-, density_normalized_cm3: true}}
   - id: R6_N2C_excitation
     reactants: {Electron: 1, N2: 1}

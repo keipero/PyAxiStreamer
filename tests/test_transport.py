@@ -34,7 +34,9 @@ class FiPyTransportTests(unittest.TestCase):
         fipy = FiPyElectronTransport(reference, .3)
         for sign in (1., -1.):
             initial = np.exp(rng.uniform(-4., 4., jit_state.ne.shape))*jit_state.gas_mask
-            velocity_r = sign*rng.uniform(-2., 2., jit_state.vex.shape)
+            # FiPyの円筒Gauss勾配は一様密度でもn/rの半径勾配を生むため、半径移流は
+            # 幾何的な参照実装（test_nonuniform_grid）で検証し、ここでは軸方向移流と拡散を比べる。
+            velocity_r = 0.*rng.uniform(-2., 2., jit_state.vex.shape)
             velocity_z = sign*rng.uniform(-2., 2., jit_state.vey.shape)
             diffusion = rng.uniform(0., .4, jit_state.ne.shape)
             diffusion[::3] = 0.
@@ -106,13 +108,23 @@ class FiPyTransportTests(unittest.TestCase):
                                 rtol=1e-14)
                 assert_array_equal(losses, 0.)
 
+    def test_van_leer_negative_flow_limits_slope_along_flow(self):
+        """負の流れでは風上が座標の大きい側。流れ方向の勾配は-1, -3、中心差-2。"""
+        state = gas_state(3, 6)
+        state.ne[:] = np.array([1., 2., 4., 7., 8., 20.])[None, :]
+        state.vey[1, 3] = -1.
+        ElectronTransport(state, 1.).step(state, .1)
+        # MC制限の傾きは-2。面値 7 - 2*(0.5 - 0.05) = 6.1、移動量0.61。
+        assert_allclose(state.ne[1, 2:4], [4.61, 6.39], rtol=1e-14)
+
     def test_van_leer_uses_axis_symmetry_on_first_radial_face(self):
         state = gas_state()
         state.ne[:, 1] = [1., 2., 4.]
         state.vex[1, 1] = 1.
         losses = ElectronTransport(state, 1.).step(state, .2)
-        # r=0.5での勾配は0.5、セル体積0.5、面積1、面速度1。
-        transfer = .2 * (1. + .5*.5*(.5 - .2))
+        # r=0.5での勾配は隣接差1の半分で0.5。中心から面r=1までの距離0.5、
+        # 半時間の移動0.1。セル体積0.5、面積1、面速度1。
+        transfer = .2 * (1. + .5*(.5 - .1))
         assert_allclose(state.ne[:2, 1], [1. - transfer/.5, 2. + transfer/1.5],
                         rtol=1e-14)
         assert_array_equal(losses, 0.)

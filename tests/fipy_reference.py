@@ -145,7 +145,7 @@ class FiPyElectronTransport(ElectronTransport):
             flux = face_fluxes(np.asarray(density.old.value), self._centered,
                 *grid.face_ids, grid.low, grid.high, self.low_gas, self.interior,
                 grid.area, self._volume, self.advection_rates, self.diffusion_rates,
-                self.boundary_rates, self._boundary_sources, grid.spacing, dt)
+                self.boundary_rates, self._boundary_sources, grid.dr, grid.dz, grid.rh, dt)
             outward = np.where(self.low_gas[faces], flux[faces], -flux[faces])
             cells = np.where(self.low_gas[faces], grid.low[faces], grid.high[faces])
             value -= dt*np.bincount(cells, weights=outward, minlength=self._volume.size)/self._volume
