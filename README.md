@@ -290,6 +290,27 @@ history.dt.plot()
 CSV出力（`ne*.csv`・`times.csv`など）は廃止しました。旧形式の保存済みフォルダは描画Notebookでは読めないため、必要なら計算を再実行してください。
 `tests/validate_c_*.py`・`tests/report_c_validation.py`は、旧CSV出力とC版を比べた履歴用の道具としてそのまま残しています。
 
+## C++ 計算核（native_core）
+
+設定に`native_core = true`を加えると、1ステップの計算（電荷・Poisson・電場・移動度と拡散係数・反応係数・光電離・
+時間刻みの上限・輸送・反応・刻みの再試行）をすべてC++で行います。状態の配列はC++側に置き、Pythonは時刻・電圧波形・
+出力だけを受け持ちます。配列をPythonの状態へ戻すのは出力時刻・停止時・終了時だけです。
+表形式（schema 4）の反応機構にだけ対応し、それ以外の設定ではエラーになります。
+
+Poissonと光電離のHelmholtz方程式は、LUの代わりにマルチグリッド前処理付きCGで解きます
+（単精度Vサイクル、z・r方向の線緩和、粗格子は再離散化）。Poissonの初期値は直近3回の解の時間外挿です。
+打切りは`poisson_tolerance`（残差の最大値が右辺の最大値に対してこの比以下）に従います。
+
+ビルドにはCMakeとVisual Studio 2022が必要です。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File cpp/build.ps1
+```
+
+`streamer_drift_diffusion/_native/streamer_native.dll`ができていなければ、`tests/test_native*.py`はスキップされます。
+Bagheri 2018 ケース1（5 µm、284×2500セル）の0〜16 nsは、Python版の約12時間に対して76分（1ステップ約0.18 s、8スレッド）で、
+ステップ数・dt・先端位置・最大電場・全電荷がPython版と一致しました（電子密度の差は16 nsで相対1.7e-6）。
+
 ## コード構成
 
 | ファイル | 役割 |
@@ -307,6 +328,8 @@ CSV出力（`ne*.csv`・`times.csv`など）は廃止しました。旧形式の
 | `voltage_waveforms.py` | DC・インパルス入力、補間・単位換算 |
 | `output.py` | xarray・Zarrの場・刻み履歴・停止診断とその読込み |
 | `__main__.py` | tyroによるCLIとTOML設定の読込み |
+| `native.py`、`native_engine.py` | C++計算核の読込み（輸送核・マルチグリッド）と、1ステップを丸ごと受け持つエンジンの外殻 |
+| `cpp/src/` | C++計算核（`engine.cpp`・`multigrid.cpp`・`transport.cpp`） |
 
 ## 検証
 

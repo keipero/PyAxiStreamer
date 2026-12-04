@@ -1,0 +1,118 @@
+"""C++ エンジン（native_core）と Python 版の突き合わせ。ライブラリ未ビルドならスキップする。
+
+Poisson と光電離はエンジンが反復解法（許容誤差で打ち切り）、Python 版が LU なので一致は丸め誤差
+ではなく許容誤差の程度になる。許容誤差を小さくして、電場と密度を相対誤差で比べる。
+"""
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from streamer_drift_diffusion import SimulationConfig, initialize_simulation, native, run_simulation
+from streamer_drift_diffusion.output import open_fields, open_history
+from streamer_drift_diffusion.simulation import prepare_step
+from streamer_drift_diffusion.simulation_types import molecular_density
+from streamer_drift_diffusion.timestepping import advance_density, timestep_limits
+from streamer_drift_diffusion.transport import ElectronTransport
+
+from test_secondary_chemistry import write_table
+
+
+def relative(a, b):
+    return float(np.abs(a - b).max()/max(float(np.abs(a).max()), 1e-300))
+
+
+@unittest.skipUnless(native.available(), "C++ core not built (cpp/build.ps1)")
+class NativeEngineTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.config = SimulationConfig(
+            nr=16, nz=28, delta=3e-5, electrode_gap=6e-4, cathode_radius=1e-4, voltage=4000.,
+            nmax=1e19, z0=4.5e-4, sr0=5e-5, sz0=5e-5, background_ionization=1e10,
+            electron_diffusion=0., chemistry_table=self.folder / "rates.json", t_end=2e-11,
+            output_interval=1e-11, adaptive_timestep=True, dt=1e-12, dt_max=1e-11,
+            photoionization_efficiency=.05, positive_ion_mobility=2e-4, negative_ion_mobility=2.5e-4,
+            poisson_tolerance=1e-12, grid_stretch_ratio=1.1, radial_uniform_cells=8,
+            axial_uniform_cells=(6, 24), initial_uniform_density=1e12)
+        write_table(self.config.chemistry_table, self.config,
+                    fields=(0., 20., 50., 100., 200., 500., 1000., 2000., 5000., 20000.))
+
+    def compare_steps(self, config, steps=6, field_tolerance=1e-9, density_tolerance=1e-7):
+        from streamer_drift_diffusion.native_engine import NativeEngine
+        python, engine_state = initialize_simulation(config), initialize_simulation(config)
+        density = molecular_density(config)
+        transport = ElectronTransport(python, config.delta, gas_density=density)
+        engine = NativeEngine(engine_state, config, ElectronTransport(engine_state, config.delta,
+                                                                      gas_density=density))
+        self.addCleanup(engine.close)
+        time = 0.
+        for step in range(steps):
+            prepare_step(python, config, time, verbose=False)
+            expected = timestep_limits(python, config, transport=transport)
+            engine.prepare(time, config.voltage)
+            actual = engine.limits()
+            engine.sync()
+            with self.subTest(step=step, stage="prepare"):
+                for name in ("phi", "ex", "ey", "abs_e", "vex", "vey", "de"):
+                    self.assertLess(relative(getattr(python, name), getattr(engine_state, name)),
+                                    field_tolerance, name)
+                self.assertLess(relative(python.reaction_rates, engine_state.reaction_rates), field_tolerance)
+                self.assertLess(relative(python.photoionization.rate, engine_state.photoionization.rate),
+                                field_tolerance)
+                for name in ("cfl", "dielectric", "chemistry", "diffusion"):
+                    self.assertAlmostEqual(getattr(actual, name)/getattr(expected, name), 1., delta=field_tolerance)
+                self.assertEqual(actual.limiting, expected.limiting)
+            dt_python, retries_python = advance_density(python, config, expected.dt, transport=transport,
+                                                        prepared=True)
+            dt_engine, retries_engine = engine.advance(expected.dt)
+            engine.sync()
+            with self.subTest(step=step, stage="advance"):
+                self.assertEqual((dt_engine, retries_engine), (dt_python, retries_python))
+                for name in python.density_names:
+                    self.assertLess(relative(getattr(python, name), getattr(engine_state, name)),
+                                    density_tolerance, name)
+                np.testing.assert_allclose(engine_state.electron_losses, python.electron_losses, rtol=1e-9)
+            time += dt_python
+
+    def test_split_field_with_photoionization_and_ion_drift(self):
+        self.compare_steps(replace(self.config, analytic_laplace_field=True,
+                                   laplace_flux_boundaries="outer", reaction_buffer_height=1.5e-4),
+                           field_tolerance=1e-12, density_tolerance=1e-11)
+
+    def test_dirichlet_outer_boundaries(self):
+        self.compare_steps(self.config)
+
+    def test_neumann_outer_boundaries(self):
+        self.compare_steps(replace(self.config, flux_neumann_boundaries=True))
+
+    def test_run_simulation_matches_python_loop(self):
+        outputs = {}
+        for native_core in (False, True):
+            folder = self.folder / f"native_{native_core}"
+            run_simulation(replace(self.config, native_core=native_core), output_dir=folder, verbose=False)
+            outputs[native_core] = folder
+        python, engine = (open_fields(outputs[k]).load() for k in (False, True))
+        self.assertEqual(python.time.size, engine.time.size)
+        np.testing.assert_array_equal(engine.step.values, python.step.values)
+        for name in ("ne", "n2p", "o2m", "phi", "abs_e", "photoionization"):
+            self.assertLess(relative(python[name].values, engine[name].values), 1e-7, name)
+        history_python, history_engine = open_history(outputs[False]), open_history(outputs[True])
+        np.testing.assert_allclose(history_engine.dt.values, history_python.dt.values, rtol=1e-12)
+        for name in ("max_ne", "electron_number", "charge", "electrode_electron_loss"):
+            np.testing.assert_allclose(history_engine[name].values, history_python[name].values, rtol=1e-7)
+
+    def test_rejects_untabulated_chemistry(self):
+        from streamer_drift_diffusion.native_engine import NativeEngine
+        config = replace(self.config, chemistry_table=None)
+        state = initialize_simulation(config)
+        with self.assertRaises(ValueError):
+            NativeEngine(state, config, ElectronTransport(state, config.delta,
+                                                          gas_density=molecular_density(config)))
+
+
+if __name__ == "__main__":
+    unittest.main()

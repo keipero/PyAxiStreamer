@@ -225,7 +225,7 @@ class SimulationOutput:
         (self.directory / "run_config.json").write_text(json.dumps(self.metadata, indent=2), encoding="utf-8")
         return self
 
-    def record_step(self, step, time, dt, limits, limiting, retries):
+    def record_step(self, step, time, dt, limits, limiting, retries, diagnostics=None):
         """受理した1更新の刻み・制約・収支を履歴へ加える。
 
         Parameters
@@ -254,14 +254,18 @@ class SimulationOutput:
         ...     open_history(directory).limiting.values.tolist()
         ['dt_max']
         """
-        state = self.state
-        volume = state.volume * (2 * np.pi)
-        charge_density = self.config.elementary_charge * sum(
-            charge * getattr(state, name) for name, charge in state.charges.items())
-        row = (step, time, dt, limits.cfl, limits.dielectric, limits.chemistry, limits.diffusion,
-               limiting, retries, float(np.min(state.ne[state.gas_mask])), float(np.max(state.ne)),
-               float(np.max(state.abs_e)), float(np.sum(state.ne * volume)),
-               float(np.sum(charge_density * volume)), *state.electron_losses)
+        if diagnostics is not None:  # C++ エンジンが計算した集計値（min_ne から流出数まで）
+            row = (step, time, dt, limits.cfl, limits.dielectric, limits.chemistry, limits.diffusion,
+                   limiting, retries, *diagnostics)
+        else:
+            state = self.state
+            volume = state.volume * (2 * np.pi)
+            charge_density = self.config.elementary_charge * sum(
+                charge * getattr(state, name) for name, charge in state.charges.items())
+            row = (step, time, dt, limits.cfl, limits.dielectric, limits.chemistry, limits.diffusion,
+                   limiting, retries, float(np.min(state.ne[state.gas_mask])), float(np.max(state.ne)),
+                   float(np.max(state.abs_e)), float(np.sum(state.ne * volume)),
+                   float(np.sum(charge_density * volume)), *state.electron_losses)
         for values, value in zip(self._history.values(), row):
             values.append(value)
 

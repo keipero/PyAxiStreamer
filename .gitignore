@@ -14,3 +14,7 @@ figures/
 
 # Benchmark run outputs
 benchmarks/*/out/
+
+# C++ build outputs
+cpp/build/
+streamer_drift_diffusion/_native/

@@ -204,6 +204,7 @@ class SimulationConfig:
     radial_uniform_cells: int | None = None  # 軸から幅deltaにする半径方向のセル数。Noneは全て等間隔
     axial_uniform_cells: tuple[int, int] | None = None  # 幅deltaにする軸方向セルの範囲(start, stop)。Noneは全て等間隔
     max_cell_size: float | None = None  # 伸張したセル幅の上限 [m]。Noneは上限なし
+    native_core: bool = False  # Trueなら1ステップの計算をC++エンジン（cpp/）で行う
 
 
 def molecular_density(config):
