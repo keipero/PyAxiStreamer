@@ -82,13 +82,17 @@ class PhotoionizationSolver:
         wall = np.where(boundary & ~open_faces, conductance, 0.)
         wall = grid.sum_faces(wall * low_gas, wall * high_gas).ravel(order="F")[self._mask]
         open_area = grid.area * open_faces
-        surface = grid.sum_faces(open_area * low_gas, open_area * high_gas)
-        surface = surface.ravel(order="F")[self._mask]
+        half_cell = grid.distances(self._gas)
         coupling = np.where(interior, conductance, 0.)
-        half_cell = grid.spacing / 2
+
+        def surface(kappa):
+            # 開放面ごとに気体中心から面までの半セル距離でRobin係数を作る。
+            rate = open_area * kappa / (1. + kappa * half_cell)
+            return grid.sum_faces(rate * low_gas, rate * high_gas).ravel(order="F")[self._mask]
+
         return tuple(splu(grid.conductance_matrix(
             coupling,
-            wall + kappa**2 * self._volume + surface * kappa / (1. + kappa * half_cell),
+            wall + kappa**2 * self._volume + surface(kappa),
             cells=self._gas,
         )) for kappa in self._absorption)
 

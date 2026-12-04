@@ -67,7 +67,17 @@ state = run_simulation(config, write_output=False, verbose=False)
 ## 数値モデル
 
 - 電位・密度はセル中心、法線電場・電子速度は全セル面に置くスタガード配置です。
-- `state.grid`がNumPyの等間隔円筒格子で、面の隣接セル、面積・体積、境界区分、距離と有限体積行列の組立を管理します。面番号はFiPyの`CylindricalGrid2D`と同じです。
+- `state.grid`がNumPyの円筒格子で、面の隣接セル、面積・体積、境界区分、距離と有限体積行列の組立を管理します。面番号はFiPyの`CylindricalGrid2D`と同じです。
+- 格子は既定で幅`delta`の等間隔です。不等間隔（等比伸張）にするには次を指定します。等間隔帯は従来と同じ浮動小数点値になり、伸張部は面座標の和で領域の半径・高さが決まります（`nr*delta`とは限りません）。
+
+| 設定 | 意味 |
+|---|---|
+| `grid_stretch_ratio` | 等間隔帯の外でセル幅をセルごとに掛ける比（1以上、2次精度のため1.1以下を推奨）。既定1 |
+| `radial_uniform_cells` | 軸から幅`delta`にする半径方向セル数。その外側は等比で広がる。`None`は全て等間隔 |
+| `axial_uniform_cells` | 幅`delta`にする軸方向セル範囲`(start, stop)`。下側（z=0向き）と上側へ等比で広がる。`None`は全て等間隔 |
+| `max_cell_size` | 伸張したセル幅の上限 [m]。`None`は上限なし |
+
+- 面とセル中心の距離・面積・体積は面座標から求め、Poisson・光電離・拡散は「面積/中心間距離」、電場は電位差/中心間距離、接線電場は半幅による線形補間で評価します。
 - 密度・電位・中心電場は`(nr,nz)`、半径面は`(nr+1,nz)`、軸方向面は`(nr,nz+1)`です。
 - 座標はm、密度はm⁻³、電位はV、換算電場Ex/Ey/absEはTd、速度はm/sです。
 - 電極は`gas_mask=False`のセルによる階段状近似です。先端位置は`electrode_gap`、形状は`cathode_radius`で設定します。
@@ -80,6 +90,20 @@ state = run_simulation(config, write_output=False, verbose=False)
 気体間の面だけを`grid.conductance_matrix()`で結合し、電極・接地・外端のDirichlet条件は共有の面積・半セル距離から対角項と境界源を作ります。
 金属セルは気体との結合を切った独立固定式です。大きな罰則係数は使いません。
 外周・上端は双曲線電極の解析式に現在の印加電圧を掛けた電位、接地面は0 V、電極は印加電圧です。
+
+外端の境界条件と、境界付近の人為的な放電を抑える設定：
+
+| 設定 | 内容 |
+|---|---|
+| `laplace_flux_boundaries` | `"outer"` は外周、`"outer_and_top"` は上端も、法線電場を解析Laplace電場に固定する（空間電荷による電位は同次Neumann）。既定 `"none"` は解析電位のDirichlet。空間電荷が近づくと、Dirichletの外周には電場が集中する。 |
+| `electrode_contact_radius` | `"outer_and_top"` で、上端のうち電極電位に固定する軸付近の半径 [m]。既定は上端の1セル上での双曲線電極の半径。 |
+| `reaction_buffer_height` | 上端からこの厚さ [m] で反応・光電離・背景電離を止める。電極胴体が上端を横切る角での暴走を抑える。 |
+| `analytic_laplace_field` | `true` で電場を「双曲線電極の解析Laplace電場（面中心で解析微分）＋電極電圧0で解いた空間電荷電場」に分ける（Komuroらの φ = φ_L + φ_p）。総電位を直接解くと、階段状の電極セルの角でLaplace電場が最大約2割ずれ、先端から外れた位置で早く着火する。 |
+| `initial_uniform_density` | 気体全域に一様に置く準中性の初期電子密度 [m⁻³]（Komuroらは5e9）。Gaussian種に加える。 |
+
+上端を針先端の高さに置く（`nz*delta = electrode_gap`）と電極セルはなくなり、上端の電位が電極の代わりになります。
+50 kV級の過電圧では、上端で全面Dirichletにすると導体として働いて電場が集中し、全面Neumannにすると電極電位が浮くため、
+先端の数mm上まで領域を取り、上端に緩衝層を置く構成が安定です。
 
 `PoissonSolver`は初期化時に左辺行列を一度だけ組みます。
 初回の求解時にSciPyの`splu()`によるSuperLU分解を作って保持し、以後は電荷と印加電圧から右辺だけを更新します。
@@ -102,7 +126,7 @@ python -m streamer_drift_diffusion --poisson-tolerance=1e-10 --t-end=0 --no-outp
 ### 電子輸送と反応
 
 `ElectronTransport`は同じ格子上でVan Leer（MC制限）移流と陽的拡散の面流束を計算し、セルの収支から密度を直接更新します。
-Numbaカーネルは単一スレッドで動作し、初回にJITコンパイルします。再構築式はFiPyの`VanLeerConvectionTerm`と同じで、FiPyによる参照実装`tests/fipy_reference.py`の`FiPyElectronTransport`と丸め誤差の範囲で一致することをテストで確認します。
+Numbaカーネルは単一スレッドで動作し、初回にJITコンパイルします。MUSCLの勾配と面値の外挿は座標上の距離（流れ方向の微分、風上セル中心から面までの距離）で評価し、不等間隔・円筒格子でも幾何的に一貫します。軸方向の移流はFiPyの`VanLeerConvectionTerm`（参照実装`tests/fipy_reference.py`）と丸め誤差の範囲で一致します。半径方向はFiPyの円筒Gauss勾配（一様密度でもn/rの偽勾配が出る）と体積/面積による外挿距離を使わないため異なり、座標から直接組み立てた独立の参照実装`tests/muscl_reference.py`と一致することを確認します。
 気体セル間では、電極・外端近傍の勾配を気体側の片側差分で求め、軸近傍の半径方向勾配には軸対称性を反映します。
 移流の再構築面密度は旧セル密度の0～2倍に制限し、合算CFL上限にはこの流出上界を使います。
 気体間のDは調和平均、電極・外部境界は気体側Dと半セル距離で吸収します。外からの流入・電子放出は含めません。
@@ -159,6 +183,30 @@ BOLOSの輸送係数を使う形式2〜4では `electron_diffusion=0` としま�
 反応は陽的に更新し、刻みの判定には負イオンの消費も含めます。
 `fields.zarr` には形式4の追加化学種N₂O（`n2o`）も保存します。
 `run_config.json` には断面積・係数表・反応機構のSHA-256と生成条件を記録します。
+
+### 二次ストリーマ用の反応機構
+
+`streamer_drift_diffusion/data/secondary_air_chemistry.yaml` は、1.5Dモデル（1Dstreamer）の基本反応と
+二次ストリーマ用の拡張（クラスターイオン N₄⁺・O₄⁺・N₂O₂⁺、O₃⁻、E/N依存の負イオン脱離、電子・イオン間の再結合）を移したものです。
+電子衝突の係数はBiagiの断面積（`1Dstreamer/streamer_1d/Bolsig/Biagi_N2_O2_1026.txt`）から作ります。
+
+```powershell
+python -m streamer_drift_diffusion.plasma_chemistry ..\..\1Dstreamer\streamer_1d\Bolsig\Biagi_N2_O2_1026.txt outputdata_coefficients\secondary_air_biagi_5000td.json --mechanism streamer_drift_diffusion\data\secondary_air_chemistry.yaml --max-td 5000 --points 241
+```
+
+機構ファイルの書き方：
+
+- `species` 節で基本9種以外の化学種を `名前: {field: 配列名, N: N原子数, O: O原子数, charge: 電荷}` と追加します。
+  追加種は `state.<配列名>` で参照でき、電荷密度・時間刻みの判定・`fields.zarr` の出力に自動で入ります。
+  原子と電荷が保存されない反応は読み込み時にエラーになります。
+- 速度係数 `rate` は `collision`（断面積）と `exp_v1` のほかに、`constant: k`、
+  `arrhenius: {A, b, Ea}`（k = A·T^b·exp(−Ea/T)、Tは気体温度）、
+  `electron_temperature: {A, b}`（k = A·Te^b、Te = (2/3)⟨ε⟩/k_B をBOLOSの平均エネルギーから）、
+  `field: {A, B, C, D}`（k = A·exp(−(B/(C+E/N))²)·exp(−(E/N/D)²)）を使えます。係数表の生成時にE/Nの格子上で評価します。
+- 気体密度で規格化した三体付着（Biagi C47）は、第三体をO₂（`O2: 2`）とN₂（`O2: 1, N2: 1`）のどちらでも書けます。
+
+`positive_ion_mobility`・`negative_ion_mobility` を正にすると、全ての正・負イオン種が面の電場に沿って
+一次風上で移動します（拡散なし、境界では流出だけ）。イオンの陽的な上限刻みは輸送のCFL条件に含めます。
 
 ## 光電離
 
@@ -242,6 +290,27 @@ history.dt.plot()
 CSV出力（`ne*.csv`・`times.csv`など）は廃止しました。旧形式の保存済みフォルダは描画Notebookでは読めないため、必要なら計算を再実行してください。
 `tests/validate_c_*.py`・`tests/report_c_validation.py`は、旧CSV出力とC版を比べた履歴用の道具としてそのまま残しています。
 
+## C++ 計算核（native_core）
+
+設定に`native_core = true`を加えると、1ステップの計算（電荷・Poisson・電場・移動度と拡散係数・反応係数・光電離・
+時間刻みの上限・輸送・反応・刻みの再試行）をすべてC++で行います。状態の配列はC++側に置き、Pythonは時刻・電圧波形・
+出力だけを受け持ちます。配列をPythonの状態へ戻すのは出力時刻・停止時・終了時だけです。
+表形式（schema 4）の反応機構にだけ対応し、それ以外の設定ではエラーになります。
+
+Poissonと光電離のHelmholtz方程式は、LUの代わりにマルチグリッド前処理付きCGで解きます
+（単精度Vサイクル、z・r方向の線緩和、粗格子は再離散化）。Poissonの初期値は直近3回の解の時間外挿です。
+打切りは`poisson_tolerance`（残差の最大値が右辺の最大値に対してこの比以下）に従います。
+
+ビルドにはCMakeとVisual Studio 2022が必要です。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File cpp/build.ps1
+```
+
+`streamer_drift_diffusion/_native/streamer_native.dll`ができていなければ、`tests/test_native*.py`はスキップされます。
+Bagheri 2018 ケース1（5 µm、284×2500セル）の0〜16 nsは、Python版の約12時間に対して76分（1ステップ約0.18 s、8スレッド）で、
+ステップ数・dt・先端位置・最大電場・全電荷がPython版と一致しました（電子密度の差は16 nsで相対1.7e-6）。
+
 ## コード構成
 
 | ファイル | 役割 |
@@ -259,6 +328,8 @@ CSV出力（`ne*.csv`・`times.csv`など）は廃止しました。旧形式の
 | `voltage_waveforms.py` | DC・インパルス入力、補間・単位換算 |
 | `output.py` | xarray・Zarrの場・刻み履歴・停止診断とその読込み |
 | `__main__.py` | tyroによるCLIとTOML設定の読込み |
+| `native.py`、`native_engine.py` | C++計算核の読込み（輸送核・マルチグリッド）と、1ステップを丸ごと受け持つエンジンの外殻 |
+| `cpp/src/` | C++計算核（`engine.cpp`・`multigrid.cpp`・`transport.cpp`） |
 
 ## 検証
 

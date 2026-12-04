@@ -4,13 +4,13 @@ import math
 
 import numpy as np
 
-from .simulation_types import SimulationConfig
+from .simulation_types import SimulationConfig, molecular_density
 from .initial_conditions import initialize_simulation
 from .electrostatics import calculate_charge_density, calculate_potential, calculate_electric_field
 from .transport_coefficients import calculate_transport_coefficients
 from .reactions import calculate_reaction_coefficients
 from .transport import ElectronTransport
-from .voltage_waveforms import load_voltage_waveform
+from .voltage_waveforms import load_voltage_waveform, applied_voltage
 from .output import SimulationOutput
 from .timestepping import TimestepError, timestep_limits, advance_density, validate_densities
 
@@ -171,20 +171,34 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
     """
     config = SimulationConfig() if config is None else config
     state = initialize_simulation(config)
-    transport = ElectronTransport(state, config.delta)
+    transport = ElectronTransport(state, config.delta, gas_density=molecular_density(config))
     waveform = load_voltage_waveform(config.voltage_waveform_file) if config.voltage_mode == "impulse" else None
     interval = config.output_interval
     time, previous_dt, step, output_number = 0.0, None, 0, 1
     context = SimulationOutput(output_dir, config, state) if write_output else nullcontext(None)
+    engine = None
+    if config.native_core:
+        from .native_engine import NativeEngine
+        engine = NativeEngine(state, config, transport)
+
+    def prepare(at):
+        if engine is None:
+            prepare_step(state, config, at, waveform=waveform, verbose=verbose)
+        else:
+            engine.prepare(at, applied_voltage(config, at, waveform=waveform))
+
     with context as output:
         try:
-            prepare_step(state, config, time, waveform=waveform, verbose=verbose)
+            prepare(time)
             if output:
+                if engine is not None:
+                    engine.sync()
                 output.save_frame(step, time, 0.)
             while time < config.t_end:
                 if step >= config.max_steps:
                     raise TimestepError(f"max_steps={config.max_steps} reached at t={time:.9e}")
-                limits = timestep_limits(state, config, transport=transport)
+                limits = (timestep_limits(state, config, transport=transport) if engine is None
+                          else engine.limits())
                 if config.adaptive_timestep:
                     if limits.dt < config.dt_min:
                         raise TimestepError(f"{limits.limiting} requires dt={limits.dt:.6e} < dt_min at t={time:.9e}")
@@ -218,20 +232,26 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
                 # 出力・終端へ揃える最後の端数は、dt_minより小さくても安全側。
                 if not config.adaptive_timestep and dt > limits.dt*(1+1e-12):
                     raise TimestepError(f"fixed dt exceeds {limits.limiting} stability constraint; reduce dt or use adaptive_timestep")
-                dt, retries = advance_density(state, config, dt, transport=transport, prepared=True)
+                if engine is None:
+                    dt, retries = advance_density(state, config, dt, transport=transport, prepared=True)
+                else:
+                    dt, retries = engine.advance(dt)
                 advanced_time = time + dt
                 # 使用dtは安定条件内のまま。時計だけをイベント時刻へ揃え、
                 # 丸め誤差分について密度更新やstep加算を繰り返さない。
                 time = event if _same_time(advanced_time, event) else advanced_time
                 step += 1
-                prepare_step(state, config, time, waveform=waveform, verbose=verbose)
+                prepare(time)
                 if output:
                     output.record_step(step, time, dt, limits,
-                                       "retry" if retries else limiting, retries)
+                                       "retry" if retries else limiting, retries,
+                                       None if engine is None else engine.diagnostics())
                 at_output = _same_time(time, next_output)
                 save = at_output or _same_time(time, config.t_end)
                 if save:
                     if output:
+                        if engine is not None:
+                            engine.sync()
                         output.save_frame(step, time, dt)
                     if verbose:
                         print(f"step = {step}, Time = {time * 1e9:.6f} ns, dt = {dt:.6e} s")
@@ -241,9 +261,14 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
                 previous_dt = dt if retries else unclipped_dt
         except (TimestepError, FloatingPointError, RuntimeError) as exc:
             if output:
+                if engine is not None:
+                    engine.sync()
                 output.save_failure(step, time, exc)
             raise TimestepError(f"simulation stopped at t={time:.9e}, step={step}: {exc}") from exc
         finally:
+            if engine is not None:
+                engine.sync()
+                engine.close()
             state.poisson.close()
             state.photoionization.close()
     return state

@@ -122,19 +122,39 @@ class PoissonSolver:
         """
         self.grid, self.gas = grid, gas.copy()
         self.radial_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
-            config.electrode_gap, config.nr*config.delta, z) for z in grid.zh])
+            config.electrode_gap, grid.radius, z) for z in grid.zh])
         self.upper_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
-            config.electrode_gap, r, config.nz*config.delta) for r in grid.rh])
+            config.electrode_gap, r, grid.height) for r in grid.rh])
         low, high = grid.adjacent(gas)
         self.flux_neumann_boundaries = config.flux_neumann_boundaries
+        self.laplace_flux_boundaries = config.laplace_flux_boundaries
         self.insulating_faces = np.zeros_like(low)
+        # 法線電場を解析Laplace電場に固定する面と、その単位電圧当たりの外向き法線勾配 [1/m]。
+        self.flux_faces = np.zeros_like(low)
+        self.laplace_gradient = np.zeros(grid.n_faces)
+        outer, top = grid.face_ids[0][-1], grid.face_ids[1][:, -1]
         if self.flux_neumann_boundaries:
-            self.insulating_faces[grid.face_ids[0][-1]] = True
-            self.insulating_faces[grid.face_ids[1][:, -1]] = True
-        self.boundary_rate = grid.area/grid.distances(gas)*((low ^ high) & ~self.insulating_faces)
+            self.insulating_faces[outer] = True
+            self.insulating_faces[top] = True
+        if self.laplace_flux_boundaries != "none":
+            radius, height = grid.radius, grid.height
+            self.flux_faces[outer] = True
+            self.laplace_gradient[outer] = [laplace_gradient(config, radius, z)[0] for z in grid.zh]
+        if self.laplace_flux_boundaries == "outer_and_top":
+            self.contact_radius = electrode_contact_radius(config, grid)
+            self.flux_faces[top] = grid.rh > self.contact_radius
+            self.laplace_gradient[top] = [laplace_gradient(config, r, height)[1] for r in grid.rh]
+        # Komuro方式: 電場 = 解析Laplace電場 + 電極電位0で解いた空間電荷電場。
+        self.analytic_laplace_field = config.analytic_laplace_field
+        if self.analytic_laplace_field:
+            self.laplace_cells = np.array([[laplace_potential(config, r, z) for z in grid.zh] for r in grid.rh])
+            self.laplace_face_field = laplace_face_field(grid, low | high, config)
+            self.space_charge_potential = np.zeros(grid.shape)
+        self.boundary_rate = grid.area/grid.distances(gas)*(
+            (low ^ high) & ~self.insulating_faces & ~self.flux_faces)
         self.diagonal = np.where(gas, grid.sum_faces(self.boundary_rate)/grid.volume, 1/grid.spacing**2)
         self.potential = np.zeros(grid.shape)
-        self.matrix = grid.conductance_matrix(grid.area/grid.spacing*(low & high),
+        self.matrix = grid.conductance_matrix(grid.area/grid.distances(gas)*(low & high),
                                               (self.diagonal*grid.volume).ravel(order='F'))
         self.tolerance = config.poisson_tolerance
         self._lu = None
@@ -152,6 +172,7 @@ class PoissonSolver:
         Notes
         -----
         radial_boundary・upper_boundaryの現在値を参照して計算する。
+        laplace_flux_boundariesでは、固定した法線勾配による面流束 A·∂φ_L/∂n も加える。
 
         Examples
         --------
@@ -163,8 +184,8 @@ class PoissonSolver:
         (2, 3)
         """
         grid = self.grid
-        return np.where(self.gas,
-            grid.sum_faces(self.boundary_rate*boundary_values(self, 1.))/grid.volume, self.diagonal)
+        faces = self.boundary_rate*boundary_values(self, 1.) + grid.area*self.laplace_gradient*self.flux_faces
+        return np.where(self.gas, grid.sum_faces(faces)/grid.volume, self.diagonal)
 
     def solve(self, rho, voltage):
         """有限性と残差を検査し、指定した電荷源・電圧の総電位を返す。
@@ -194,6 +215,8 @@ class PoissonSolver:
         残差の右辺が0の場合、分母下限にはnp.finfo(float).tinyを使う。
         potentialはstate.phiと同じ正本。残差異常・求解例外では求解前の電位へ復元し、LUを解放する。
         退避コピーはこの呼出し中だけ保持し、解を別の状態配列へコピーしない。
+        analytic_laplace_fieldでは、電極・境界電圧0で空間電荷電位φ_pを解いて
+        space_charge_potentialに保持し、potentialには φ_p + voltage·φ_L（金属はvoltage）を返す。
 
         Examples
         --------
@@ -211,8 +234,9 @@ class PoissonSolver:
         if not np.isfinite(voltage) or not np.all(np.isfinite(rho)):
             raise RuntimeError("nonfinite Poisson source or voltage")
         previous = self.potential.copy()
+        boundary_voltage = 0. if self.analytic_laplace_field else voltage
         try:
-            rhs = ((np.where(self.gas, rho, 0.) + voltage*self.boundary_source)*self.grid.volume).ravel(order='F')
+            rhs = ((np.where(self.gas, rho, 0.) + boundary_voltage*self.boundary_source)*self.grid.volume).ravel(order='F')
             if not np.all(np.isfinite(rhs)):
                 raise RuntimeError('nonfinite Poisson right-hand side')
             if self._lu is None:
@@ -223,6 +247,10 @@ class PoissonSolver:
             if not np.all(np.isfinite(values)) or not np.isfinite(self.residual) or self.residual > self.tolerance:
                 raise RuntimeError(f"Poisson solve failed residual check: {self.residual:.6e}")
             self.potential[:] = values.reshape(self.grid.shape, order='F')
+            if self.analytic_laplace_field:
+                self.potential[~self.gas] = 0.
+                self.space_charge_potential[:] = self.potential
+                self.potential += voltage*self.laplace_cells
             self.potential[~self.gas] = voltage
         except Exception:
             self.potential[:] = previous
@@ -356,6 +384,133 @@ def hyperbolic_curve(vele, cr, b, r, z):
     return vele * math.log(1 / math.tan(theta / 2)) / math.log(1 / math.tan(theta_i / 2))
 
 
+def electrode_contact_radius(config, grid=None):
+    """上端で電極電位に固定する軸付近の半径 [m] を返す。
+
+    config.electrode_contact_radiusがNoneなら、上端の1セル上（gridを渡せば上端＋最上段のセル幅、
+    省略時はz = (nz+1)*delta）で双曲線電極 (z/b)² - (r/a)² = 1 が持つ半径とする。
+
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> config = SimulationConfig(nz=260, delta=50e-6, electrode_gap=13e-3, cathode_radius=300e-6)
+    >>> round(electrode_contact_radius(config) * 1e6)
+    173
+    """
+    if config.electrode_contact_radius is not None:
+        return float(config.electrode_contact_radius)
+    a = math.sqrt(config.cathode_radius*config.electrode_gap)
+    if grid is None:
+        height = (config.nz + 1)*config.delta / config.electrode_gap
+    else:
+        height = (grid.height + grid.dz[-1]) / config.electrode_gap
+    return a*math.sqrt(max(height*height - 1., 0.))
+
+
+def laplace_gradient(config, r, z):
+    """単位印加電圧の解析Laplace電位の勾配 (∂φ/∂r, ∂φ/∂z) [1/m] を返す。
+
+    Parameters
+    ----------
+    config : SimulationConfig
+        cathode_radius・electrode_gap・deltaを使う。
+    r, z : float
+        評価点 [m]。外周・上端の面中心を想定する。
+
+    Returns
+    -------
+    tuple of float
+        半径・軸方向の勾配。外側が電極領域でも使えるよう、
+        領域内側へ向かう2次精度の片側差分（刻み delta*1e-3）で求める。
+
+    Examples
+    --------
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> config = SimulationConfig(delta=1e-5, electrode_gap=1e-3, cathode_radius=1e-4)
+    >>> gr, gz = laplace_gradient(config, 2e-4, 1e-3)
+    >>> gr < 0. < gz
+    True
+    """
+    h = 1e-3*config.delta
+
+    def phi(rr, zz):
+        return hyperbolic_curve(1., config.cathode_radius, config.electrode_gap, rr, zz)
+
+    def backward(f, x):
+        return (3.*f(x) - 4.*f(x - h) + f(x - 2.*h))/(2.*h)
+
+    return backward(lambda rr: phi(rr, z), r), backward(lambda zz: phi(r, zz), z)
+
+
+def _spheroidal(config, r, z):
+    """双曲線電極の解析解に共通な量 (q, s=a2², u=b2², S=2s+D, L_i) を返す。"""
+    b = config.electrode_gap
+    a2 = config.cathode_radius*b
+    q2 = b*b + a2
+    distance = r*r + z*z - q2
+    total = 2.*q2 + distance
+    root = math.sqrt(max(total*total - 4.*z*z*q2, 0.))
+    u = 2.*z*z*q2/(total + root) if total + root > 0. else 0.
+    spread = math.sqrt(distance*distance + 4.*r*r*q2)
+    level = math.log(1./math.tan(.5*math.atan2(math.sqrt(a2), b)))
+    return math.sqrt(q2), q2 - u, u, spread, level, total + root
+
+
+def laplace_potential(config, r, z):
+    """単位印加電圧の解析Laplace電位を、電極内部へ滑らかに延長して返す。
+
+    hyperbolic_curve()と同じ解析式だが、電極内部で1に丸めない。
+    階段状の電極セルに接する面の中心が真の電極の内側にあっても、解析電場を連続に評価できる。
+
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> config = SimulationConfig(electrode_gap=1e-3, cathode_radius=1e-4)
+    >>> round(laplace_potential(config, 0., 1e-3), 12), round(laplace_potential(config, 0., 0.), 12)
+    (1.0, 0.0)
+    """
+    q, s, u, _, level, _ = _spheroidal(config, r, z)
+    if s <= 0.:
+        return math.inf
+    return math.log(1./math.tan(.5*math.atan2(math.sqrt(s), math.sqrt(u)))) / level
+
+
+def laplace_field_gradient(config, r, z):
+    """単位印加電圧の解析Laplace電位の解析勾配 (∂φ/∂r, ∂φ/∂z) [1/m]。
+
+    回転双曲面座標の陽な微分で、接地平面 z=0 と電極内部への延長でも有限の値を返す（z ≥ 0）。
+
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> config = SimulationConfig(electrode_gap=1e-3, cathode_radius=1e-4)
+    >>> gr, gz = laplace_field_gradient(config, 2e-4, 5e-4)
+    >>> h = 1e-9
+    >>> fz = (laplace_potential(config, 2e-4, 5e-4 + h) - laplace_potential(config, 2e-4, 5e-4 - h)) / (2*h)
+    >>> abs(gz/fz - 1.) < 1e-6 and gr < 0.
+    True
+    """
+    q, s, u, spread, level, twice = _spheroidal(config, r, z)
+    z_over_b2 = math.sqrt(twice/(2.*q*q))
+    dz = q*z_over_b2/(level*spread)
+    dr = -q*r*math.sqrt(u)/(level*s*spread)
+    return dr, dz
+
+
+def laplace_face_field(grid, active, config):
+    """各面の中心で、単位印加電圧の解析Laplace電場の法線成分 -∂φ_L/∂n [V/m] を返す。
+
+    activeでない面と面積0の対称軸面は0。半径面の法線は+r、軸方向面は+z。
+    """
+    radial, axial = grid.face_ids
+    field = np.zeros(grid.n_faces)
+    for i in range(radial.shape[0]):
+        for j in range(radial.shape[1]):
+            face = radial[i, j]
+            if active[face] and grid.area[face] > 0.:
+                field[face] = -laplace_field_gradient(config, grid.r_faces[i], grid.zh[j])[0]
+    for k in range(axial.shape[0]):
+        for m in range(axial.shape[1]):
+            face = axial[k, m]
+            if active[face]:
+                field[face] = -laplace_field_gradient(config, grid.rh[k], grid.z_faces[m])[1]
+    return field
+
+
 
 def calculate_charge_density(state, config):
     """粒子数密度から体積電荷源rho [V/m^2]を計算する。
@@ -387,9 +542,8 @@ def calculate_charge_density(state, config):
     >>> float(state.rho.max())
     0.0
     """
-    positive = state.n2p + state.o2p
-    negative = state.om + state.o2m + state.ne
-    state.rho[:] = (config.elementary_charge / config.vacuum_permittivity) * (positive - negative)
+    net = sum(charge * getattr(state, name) for name, charge in state.charges.items())
+    state.rho[:] = (config.elementary_charge / config.vacuum_permittivity) * net
     state.rho[~state.gas_mask] = 0.
 
 
@@ -417,6 +571,9 @@ def calculate_electric_field(state, config, *, voltage=None):
     面法線電場はPoissonの有限体積係数と同じ距離・境界電位を使う。
     軸は法線電場0。電極・接地は半セル幅のDirichlet面。
     flux_neumann_boundariesでは上端と半径方向外周の法線電場も0。
+    laplace_flux_boundariesでは、その法線電場を解析Laplace電場（単位応答×電圧）とする。
+    analytic_laplace_fieldでは、空間電荷電位（電極・境界電圧0の解）の面電場に、
+    面中心で解析微分したLaplace電場を加える。固定面での空間電荷電場は0。
     中心成分は対向する2面の算術平均で、中心abs_eはその2成分から求める。
     電極内部の面電場・中心電場は0、気体・電極間の法線電場は保持する。
     等間隔格子を対象とする。電場の単位は全てTd。
@@ -435,13 +592,21 @@ def calculate_electric_field(state, config, *, voltage=None):
     """
     voltage = config.voltage if voltage is None else voltage
     scale = molecular_density(config) * 1e-21
-    grid, gas = state.grid, state.gas_mask
-    boundary = boundary_values(state, voltage)
+    grid, gas, poisson = state.grid, state.gas_mask, state.poisson
+    split = poisson.analytic_laplace_field
+    boundary = boundary_values(state, 0. if split else voltage)
     low_gas, high_gas = grid.adjacent(gas)
-    low, high = grid.adjacent(state.phi)
+    low, high = grid.adjacent(poisson.space_charge_potential if split else state.phi)
     low, high = np.where(low_gas, low, boundary), np.where(high_gas, high, boundary)
     field = -(high-low)/(grid.distances(gas)*scale)
-    field *= (low_gas | high_gas) & (grid.area > 0.) & ~state.poisson.insulating_faces
+    field *= (low_gas | high_gas) & (grid.area > 0.) & ~poisson.insulating_faces
+    fixed = poisson.flux_faces & (low_gas | high_gas)
+    if split:
+        # 空間電荷電位は固定面で同次Neumann。解析Laplace電場は全ての気体隣接面に加える。
+        field[fixed] = 0.
+        field += voltage*poisson.laplace_face_field/scale
+    else:
+        field[fixed] = -voltage*poisson.laplace_gradient[fixed]/scale
     er, ez = state.er_face, state.ez_face
     er[:], ez[:] = grid.split_faces(field)
     state.ex[:] = .5 * (er[:-1] + er[1:]) * gas

@@ -11,3 +11,10 @@ figures/
 
 # Independent numerical diagnostics and generated artifacts
 /diagnostics_20261029/
+
+# Benchmark run outputs
+benchmarks/*/out/
+
+# C++ build outputs
+cpp/build/
+streamer_drift_diffusion/_native/
