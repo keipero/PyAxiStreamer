@@ -1,0 +1,32 @@
+# 放電開始の遅れの試験（k26_V25_air_10um.toml と同じ 10 µm 格子・条件で 5.8 ns まで、0.1 ns ごとに出力）。
+# 領域の高さを約 18 mm にし、針先の面より上では反応を止める（元と同じ扱い。領域の高さだけの効果を見る）。
+nr = 211
+nz = 1382
+delta = 10e-6
+electrode_gap = 13e-3
+cathode_radius = 500e-6
+z0 = 12.9e-3
+sr0 = 1e-4
+sz0 = 1e-4
+nmax = 0.0
+background_ionization = 0.0
+voltage_mode = "impulse"
+impulse_peak_voltage = 25000.0
+voltage_waveform_file = "benchmarks/komuro/waveform_V25_rise7.9_width35.txt"
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_5000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+reaction_buffer_height = 0.004966
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 5.8e-9
+output_interval = 0.1e-9
+laplace_flux_boundaries = "outer"
+photoionization_efficiency = 0.01
+initial_uniform_density = 5e9
+analytic_laplace_field = true
+grid_stretch_ratio = 1.06
+radial_uniform_cells = 150
+axial_uniform_cells = [0, 1325]
+semi_implicit_field = true
+native_core = true

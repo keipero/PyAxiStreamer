@@ -1,0 +1,35 @@
+# Komuro et al. 2026 J. Phys. D 図 1(a) の 25 kV・空気ケースを 5 µm 格子で 0〜約 5 ns（12 kV 到達から）だけ計算する格子収束試験。
+# 小室の格子（Δr = 2.5 µm〜、Δz = 1〜10 µm）に近づけ、25 µm・10 µm で見えた先端の環状化・電場最大の軸外れが残るかを見る。
+# 格子: 5 µm を半径 0-0.6 mm・軸 z = 6.5-13.25 mm（針先から 6.5 mm まで）に置き、外側は 1.0622 倍ずつ広げる
+# （z = 6.5 mm で一様部が始まり、針先 z = 13 mm に面が一致）。193x1464 = 28.3 万セル、半径 7.5 mm。
+# その他の条件は k26_V25_air_25um.toml と同じ。
+nr = 193
+nz = 1464
+delta = 5e-6
+electrode_gap = 13e-3
+cathode_radius = 500e-6
+z0 = 12.9e-3
+sr0 = 1e-4
+sz0 = 1e-4
+nmax = 0.0
+background_ionization = 0.0
+voltage_mode = "impulse"
+impulse_peak_voltage = 25000.0
+voltage_waveform_file = "benchmarks/komuro/waveform_V25_rise7.9_width35.txt"
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_5000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+reaction_buffer_height = 0.0012416150570684781  # 上端から針先面 13 mm まで
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 8.0e-9
+output_interval = 0.2e-9
+laplace_flux_boundaries = "outer"
+photoionization_efficiency = 0.01
+initial_uniform_density = 5e9
+analytic_laplace_field = true
+grid_stretch_ratio = 1.062214898052655
+radial_uniform_cells = 120
+axial_uniform_cells = [72, 1422]
+semi_implicit_field = true
+native_core = true
