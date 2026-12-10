@@ -9,8 +9,12 @@ MAX_FACE_RATIO = 2.
 
 @njit(cache=True)
 def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
-                         low_gas, high_gas, interior, area, volume, distance):
-    """面係数を作り、セルごとの最大流出頻度を集計する。"""
+                         low_gas, high_gas, interior, area, volume, distance, gain):
+    """面係数を作り、セルごとの最大流出頻度を集計する。
+
+    gainは吸収面の外向き移流に掛ける係数（面ごと、通常1）。セル内のなだれ増倍を含める
+    ときに1より大きくなり、吸収係数と刻みの上限の両方に入る。
+    """
     advection = np.empty_like(speed)
     diffusion = np.empty_like(speed)
     absorption = np.zeros_like(speed)
@@ -25,7 +29,7 @@ def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
         advection[face] = speed[face]*area[face]
         if left_gas != right_gas:
             outward = speed[face] if left_gas else -speed[face]
-            absorption[face] = area[face]*max(outward, 0.) + diffusion[face]
+            absorption[face] = area[face]*max(outward, 0.)*gain[face] + diffusion[face]
         if not (np.isfinite(advection[face]) and np.isfinite(diffusion[face])
                 and np.isfinite(absorption[face])):
             raise FloatingPointError("nonfinite transport face coefficients")
@@ -42,7 +46,7 @@ def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
             for side, face in enumerate(faces):
                 diff += diffusion[face]
                 outward = advection[face] if side % 2 else -advection[face]
-                drift += max(outward, 0.)*(MAX_FACE_RATIO if interior[face] else 1.)
+                drift += max(outward, 0.)*(MAX_FACE_RATIO if interior[face] else gain[face])
             diffusion_max = max(diffusion_max, diff/volume[cell])
             transport_max = max(transport_max, (diff + drift)/volume[cell])
     if not np.isfinite(transport_max):

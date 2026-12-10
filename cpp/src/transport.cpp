@@ -28,7 +28,7 @@ SN_API int sn_transport_prepare(
     const double* speed, const double* coefficient, const std::uint8_t* gas,
     const index_t* radial, const index_t* axial, const index_t* low, const index_t* high,
     const std::uint8_t* low_gas, const std::uint8_t* high_gas, const std::uint8_t* interior,
-    const double* area, const double* volume, const double* distance,
+    const double* area, const double* volume, const double* distance, const double* gain,
     double* advection, double* diffusion, double* absorption,
     double* transport_max_out, double* diffusion_max_out) {
   const Faces faces{nr, nz, radial, axial};
@@ -45,7 +45,7 @@ SN_API int sn_transport_prepare(
     absorption[face] = 0.;
     if (left_gas != right_gas) {
       const double outward = left_gas ? speed[face] : -speed[face];
-      absorption[face] = area[face]*std::max(outward, 0.) + diffusion[face];
+      absorption[face] = area[face]*std::max(outward, 0.)*gain[face] + diffusion[face];
     }
     if (!(std::isfinite(advection[face]) && std::isfinite(diffusion[face])
           && std::isfinite(absorption[face]))) {
@@ -71,7 +71,7 @@ SN_API int sn_transport_prepare(
           const index_t face = list[side];
           diff += diffusion[face];
           const double outward = (side % 2) ? advection[face] : -advection[face];
-          drift += std::max(outward, 0.)*(interior[face] ? MAX_FACE_RATIO : 1.);
+          drift += std::max(outward, 0.)*(interior[face] ? MAX_FACE_RATIO : gain[face]);
         }
         local_diffusion = std::max(local_diffusion, diff/volume[cell]);
         local_transport = std::max(local_transport, (diff + drift)/volume[cell]);

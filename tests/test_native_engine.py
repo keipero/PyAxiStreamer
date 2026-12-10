@@ -11,6 +11,7 @@ import unittest
 import numpy as np
 
 from streamer_drift_diffusion import SimulationConfig, initialize_simulation, native, run_simulation
+from streamer_drift_diffusion.electrostatics import semi_implicit_factor
 from streamer_drift_diffusion.output import open_fields, open_history
 from streamer_drift_diffusion.simulation import prepare_step
 from streamer_drift_diffusion.simulation_types import molecular_density
@@ -41,19 +42,26 @@ class NativeEngineTests(unittest.TestCase):
         write_table(self.config.chemistry_table, self.config,
                     fields=(0., 20., 50., 100., 200., 500., 1000., 2000., 5000., 20000.))
 
-    def compare_steps(self, config, steps=6, field_tolerance=1e-9, density_tolerance=1e-7):
+    def compare_steps(self, config, steps=6, field_tolerance=1e-9, density_tolerance=1e-7,
+                      implicit_dt=None):
         from streamer_drift_diffusion.native_engine import NativeEngine
         python, engine_state = initialize_simulation(config), initialize_simulation(config)
         density = molecular_density(config)
-        transport = ElectronTransport(python, config.delta, gas_density=density)
+        avalanche = config.electrode_avalanche_flux
+        transport = ElectronTransport(python, config.delta, gas_density=density, avalanche_flux=avalanche)
         engine = NativeEngine(engine_state, config, ElectronTransport(engine_state, config.delta,
-                                                                      gas_density=density))
+                                                                      gas_density=density,
+                                                                      avalanche_flux=avalanche))
         self.addCleanup(engine.close)
         time = 0.
+        largest_factor = 0.
         for step in range(steps):
-            prepare_step(python, config, time, verbose=False)
+            if implicit_dt is not None:
+                largest_factor = max(largest_factor,
+                                     float(semi_implicit_factor(python, config, implicit_dt).max()))
+            prepare_step(python, config, time, verbose=False, implicit_dt=implicit_dt)
             expected = timestep_limits(python, config, transport=transport)
-            engine.prepare(time, config.voltage)
+            engine.prepare(time, config.voltage, implicit_dt)
             actual = engine.limits()
             engine.sync()
             with self.subTest(step=step, stage="prepare"):
@@ -66,9 +74,10 @@ class NativeEngineTests(unittest.TestCase):
                 for name in ("cfl", "dielectric", "chemistry", "diffusion"):
                     self.assertAlmostEqual(getattr(actual, name)/getattr(expected, name), 1., delta=field_tolerance)
                 self.assertEqual(actual.limiting, expected.limiting)
-            dt_python, retries_python = advance_density(python, config, expected.dt, transport=transport,
+            dt = expected.dt if implicit_dt is None else min(expected.dt, implicit_dt)
+            dt_python, retries_python = advance_density(python, config, dt, transport=transport,
                                                         prepared=True)
-            dt_engine, retries_engine = engine.advance(expected.dt)
+            dt_engine, retries_engine = engine.advance(dt)
             engine.sync()
             with self.subTest(step=step, stage="advance"):
                 self.assertEqual((dt_engine, retries_engine), (dt_python, retries_python))
@@ -77,11 +86,78 @@ class NativeEngineTests(unittest.TestCase):
                                     density_tolerance, name)
                 np.testing.assert_allclose(engine_state.electron_losses, python.electron_losses, rtol=1e-9)
             time += dt_python
+        return largest_factor
+
+    def semi_implicit_config(self, **changes):
+        # 誘電緩和時間が刻みより十分短くなる密度（Δt σ/ε₀ が 1 を大きく超える）。
+        return replace(self.config, semi_implicit_field=True, initial_uniform_density=1e22, **changes)
+
+    def test_semi_implicit_split_field(self):
+        config = self.semi_implicit_config(analytic_laplace_field=True, laplace_flux_boundaries="outer",
+                                           reaction_buffer_height=1.5e-4)
+        factor = self.compare_steps(config, implicit_dt=5e-12, field_tolerance=1e-9, density_tolerance=1e-9)
+        self.assertGreater(factor, 10.)
+
+    def test_semi_implicit_dirichlet_outer_boundaries(self):
+        factor = self.compare_steps(self.semi_implicit_config(), implicit_dt=5e-12)
+        self.assertGreater(factor, 10.)
+
+    def test_semi_implicit_neumann_outer_boundaries(self):
+        self.compare_steps(self.semi_implicit_config(flux_neumann_boundaries=True), implicit_dt=5e-12)
+
+    def test_semi_implicit_run_matches_python_loop(self):
+        config = self.semi_implicit_config(analytic_laplace_field=True, laplace_flux_boundaries="outer")
+        outputs = {}
+        for native_core in (False, True):
+            folder = self.folder / f"semi_{native_core}"
+            run_simulation(replace(config, native_core=native_core), output_dir=folder, verbose=False)
+            outputs[native_core] = folder
+        python, engine = (open_fields(outputs[k]).load() for k in (False, True))
+        np.testing.assert_array_equal(engine.step.values, python.step.values)
+        for name in ("ne", "n2p", "o2m", "phi", "abs_e"):
+            self.assertLess(relative(python[name].values, engine[name].values), 1e-7, name)
+        history = open_history(outputs[False])
+        np.testing.assert_allclose(open_history(outputs[True]).dt.values, history.dt.values, rtol=1e-12)
+        # 誘電緩和の上限を大きく超える刻みで安定に進む。
+        self.assertGreater(float((history.dt/history.dt_dielectric).max()), 5.)
 
     def test_split_field_with_photoionization_and_ion_drift(self):
         self.compare_steps(replace(self.config, analytic_laplace_field=True,
                                    laplace_flux_boundaries="outer", reaction_buffer_height=1.5e-4),
                            field_tolerance=1e-12, density_tolerance=1e-11)
+
+    def test_electrode_avalanche_flux(self):
+        config = replace(self.config, analytic_laplace_field=True, laplace_flux_boundaries="outer",
+                         electrode_avalanche_flux=True, voltage=8000.)
+        # 電極に接するセルで係数が1から大きく離れる条件であることを確かめる。
+        state = initialize_simulation(config)
+        transport = ElectronTransport(state, config.delta, gas_density=molecular_density(config),
+                                      avalanche_flux=True)
+        prepare_step(state, config, 0., verbose=False)
+        transport.prepare(state)
+        self.assertGreater(float(np.abs(transport.boundary_gain - 1.).max()), .1)  # 試験用の表では付着が勝ち g < 1
+        self.compare_steps(config, field_tolerance=1e-11, density_tolerance=1e-11)
+
+    def test_electrode_cut_cell(self):
+        config = replace(self.config, analytic_laplace_field=True, laplace_flux_boundaries="outer",
+                         electrode_cut_cell=True, electrode_avalanche_flux=True)
+        self.assertTrue(np.any(initialize_simulation(config).poisson.distance
+                               != initialize_simulation(replace(config, electrode_cut_cell=False)).poisson.distance))
+        self.compare_steps(config, field_tolerance=1e-11, density_tolerance=1e-11)
+        self.compare_steps(self.semi_implicit_config(electrode_cut_cell=True), implicit_dt=5e-12)
+
+    def test_semi_implicit_electrode_avalanche_flux_run(self):
+        config = self.semi_implicit_config(analytic_laplace_field=True, laplace_flux_boundaries="outer",
+                                           electrode_avalanche_flux=True)
+        outputs = {}
+        for native_core in (False, True):
+            folder = self.folder / f"avalanche_{native_core}"
+            run_simulation(replace(config, native_core=native_core), output_dir=folder, verbose=False)
+            outputs[native_core] = folder
+        python, engine = (open_fields(outputs[k]).load() for k in (False, True))
+        np.testing.assert_array_equal(engine.step.values, python.step.values)
+        for name in ("ne", "n2p", "phi", "abs_e"):
+            self.assertLess(relative(python[name].values, engine[name].values), 1e-7, name)
 
     def test_dirichlet_outer_boundaries(self):
         self.compare_steps(self.config)

@@ -43,9 +43,11 @@ class TransportKernelTests(unittest.TestCase):
         grid = state.grid
         speed = grid.pack_faces(state.vex, state.vey)
         coefficient = np.where(transport.gas, state.de, 0.).ravel(order="F")
+        gain = np.ones(grid.area.size)
+        gain[transport.boundary] = rng.uniform(.5, 4., int(transport.boundary.sum()))
         prepare = (speed, coefficient, transport._gas_flat, *grid.face_ids, grid.low, grid.high,
                    transport.low_gas, transport.high_gas, transport.interior,
-                   transport._coefficient_area, transport._volume, transport.distance)
+                   transport._coefficient_area, transport._volume, transport.distance, gain)
         return state, transport, prepare
 
     def test_prepare_coefficients_is_bitwise_identical(self):

@@ -31,7 +31,7 @@ SN_API int sn_transport_prepare(
     const double* speed, const double* coefficient, const std::uint8_t* gas,
     const index_t* radial, const index_t* axial, const index_t* low, const index_t* high,
     const std::uint8_t* low_gas, const std::uint8_t* high_gas, const std::uint8_t* interior,
-    const double* area, const double* volume, const double* distance,
+    const double* area, const double* volume, const double* distance, const double* gain,
     double* advection, double* diffusion, double* absorption,
     double* transport_max_out, double* diffusion_max_out);
 
@@ -120,7 +120,7 @@ class Engine {
   std::vector<double> timers = std::vector<double>(16, 0.);  // 段階ごとの累積時間 [s]
 
   void initialize();
-  void prepare(double time, double voltage, double* out);
+  void prepare(double time, double voltage, double implicit_dt, double* out);
   void advance(double dt, int max_retries, double dt_min, double* out);
   void diagnostics(double* out) const;
   const std::vector<double>& output(const std::string& name) const;
@@ -135,6 +135,9 @@ class Engine {
   void validate_densities() const;
   void charge_density();
   void solve_poisson(double time, double voltage);
+  void build_semi_implicit(double voltage, double dt);
+  double conduction_at(index_t f, double maximum_mobility) const;
+  double maximum_face_mobility() const;
   void electric_field(double voltage);
   void transport_coefficients();
   void reaction_coefficients();
@@ -157,7 +160,7 @@ class Engine {
   // 寸法
   index_t nr_ = 0, nz_ = 0, n_ = 0, nf_ = 0, n_axial_ = 0, ns_ = 0, nreact_ = 0, ntable_ = 0;
   // 入力配列への参照（initialize で固定）
-  const double *volume_ = nullptr, *area_ = nullptr, *distance_ = nullptr;
+  const double *volume_ = nullptr, *area_ = nullptr, *distance_ = nullptr, *field_distance_ = nullptr;
   const double *dr_ = nullptr, *dz_ = nullptr, *rh_ = nullptr;
   const index_t *low_ = nullptr, *high_ = nullptr, *boundary_kind_ = nullptr, *boundary_sources_ = nullptr;
   const std::uint8_t *gas_ = nullptr, *low_gas_ = nullptr, *high_gas_ = nullptr, *interior_ = nullptr;
@@ -185,6 +188,14 @@ class Engine {
   std::vector<double> exp_v1_;
   std::vector<double> ion_mobility_;  // 種ごとの sign(charge)*移動度（0 は静止）
   std::vector<index_t> moving_ions_;
+  // 吸収面のなだれ係数（electrode_avalanche_flux。Python の ElectronTransport._avalanche_gain）
+  bool avalanche_ = false;
+  std::vector<double> gain_;
+  std::vector<index_t> absorbing_, absorbing_donor_;
+  std::vector<double> absorbing_sign_, absorbing_width_;
+  struct ElectronTerm { index_t reaction; int nu; Factors factors; };
+  std::vector<ElectronTerm> electron_terms_;  // 電子を反応物とする反応（電子を1つ除いた密度因子）
+  void avalanche_gain();
   // 状態（C++ 側の正本）
   std::vector<double> densities_, saved_;
   std::vector<double> rho_, phi_, space_charge_, ex_, ey_, abs_e_, de_, photo_rate_, impact_;
@@ -197,6 +208,10 @@ class Engine {
   double step_start_ = 0.;
   // Poisson
   std::unique_ptr<Multigrid> poisson_;
+  // 半陰的 Poisson（毎刻み係数が変わるので、そのたびに階層を作り直す）
+  bool semi_implicit_ = false, implicit_active_ = false;
+  const double *p_conductance_ = nullptr, *p_rate_ = nullptr, *p_diagonal_ = nullptr, *p_flux_rate_ = nullptr;
+  std::vector<double> implicit_factor_, implicit_conductance_, implicit_rate_, implicit_diagonal_, implicit_source_;
   std::vector<std::vector<double>> history_;  // 直近 3 回の解（新しい順）
   std::vector<double> history_time_;
   std::vector<double> poisson_x_, poisson_b_;
@@ -279,6 +294,7 @@ void Engine::initialize() {
   volume_ = F("volume", n_).data();
   area_ = F("area", nf_).data();
   distance_ = F("distance", nf_).data();
+  field_distance_ = F("field_distance", nf_).data();  // Poisson・面電場の距離（切断セルでは輸送と異なる）
   dr_ = F("dr", nr_).data();
   dz_ = F("dz", nz_).data();
   rh_ = F("rh", nr_).data();
@@ -365,6 +381,25 @@ void Engine::initialize() {
     if (!terms.empty()) loss_terms_.push_back(std::move(terms));
   }
   if (loss_terms_.empty()) fail(SN_INVALID, "chemistry mechanism has no loss terms");
+  electron_terms_.clear();
+  for (index_t r = 0; r < nreact_; ++r) {
+    if (orders[r*ns_] <= 0 || net[r*ns_] == 0) continue;
+    Factors reduced;
+    for (index_t q = 0; q < ns_; ++q) {
+      const index_t power = orders[r*ns_ + q] - (q == 0 ? 1 : 0);
+      if (power) reduced.emplace_back(q, static_cast<int>(power));
+    }
+    electron_terms_.push_back({r, static_cast<int>(net[r*ns_]), reduced});
+  }
+  avalanche_ = S("avalanche_flux") != 0.;
+  gain_.assign(nf_, 1.);
+  if (avalanche_) {
+    absorbing_ = I("absorbing_faces", -1);
+    const index_t m = static_cast<index_t>(absorbing_.size());
+    absorbing_donor_ = I("absorbing_donor", m);
+    absorbing_sign_ = F("absorbing_sign", m);
+    absorbing_width_ = F("absorbing_width", m);
+  }
   ion_mobility_ = F("ion_mobility", ns_);
   moving_ions_.clear();
   for (index_t s = 0; s < ns_; ++s) if (ion_mobility_[s] != 0.) moving_ions_.push_back(s);
@@ -373,6 +408,16 @@ void Engine::initialize() {
   const std::vector<double>& p_rate = F("p_boundary_rate", nf_);
   poisson_ = build_multigrid(F("p_conductance", nf_), F("p_diagonal", n_), &p_rate);
   p_source_ = F("p_source", n_).data();
+  semi_implicit_ = S("semi_implicit") != 0.;
+  implicit_active_ = false;
+  if (semi_implicit_) {
+    p_conductance_ = F("p_conductance", nf_).data();
+    p_rate_ = p_rate.data();
+    p_diagonal_ = F("p_diagonal", n_).data();
+    p_flux_rate_ = F("p_flux_rate", nf_).data();
+    for (std::vector<double>* v : {&implicit_factor_, &implicit_conductance_, &implicit_rate_}) v->assign(nf_, 0.);
+    for (std::vector<double>* v : {&implicit_diagonal_, &implicit_source_}) v->assign(n_, 0.);
+  }
   laplace_cells_ = F("laplace_cells", n_).data();
   laplace_face_ = F("laplace_face_field", nf_).data();
   laplace_gradient_ = F("laplace_gradient", nf_).data();
@@ -412,6 +457,8 @@ void Engine::initialize() {
                                  &diffusion_, &absorption_}) {
     v->assign(nf_, 0.);
   }
+  // 半陰的 Poisson は直前の面移動度を使うので、初回は state の値から始める。
+  if (f64.count("face_mobility")) face_mobility_ = F("face_mobility", nf_);
   rates_.assign(nreact_*n_, 0.);
   face_slot_.assign(nf_, 0);
   cell_slot_.assign(n_, 0);
@@ -466,13 +513,65 @@ void Engine::charge_density() {
   }
 }
 
+// 半陰的 Poisson（Python の PoissonSolver._semi_implicit_system と同じ）: 面係数 c = dt σ/ε₀ を
+// 気体に接する面の結合に (1 + c) で掛けた行列で階層を作り直し、体積積分した右辺の境界・解析場の
+// 部分 implicit_source_ を作る。
+void Engine::build_semi_implicit(double voltage, double dt) {
+  const double maximum_mobility = maximum_face_mobility();
+  const double scale = dt*e_over_eps_;
+  int bad = 0;
+#pragma omp parallel for reduction(|: bad) schedule(static)
+  for (index_t f = 0; f < nf_; ++f) {
+    const double factor = scale*conduction_at(f, maximum_mobility);
+    if (!std::isfinite(factor)) bad |= 1;
+    implicit_factor_[f] = factor;
+    implicit_conductance_[f] = p_conductance_[f]*(1. + factor);
+    implicit_rate_[f] = p_rate_[f]*(1. + factor);
+  }
+  if (bad) fail(SN_SOLVER, "nonfinite semi-implicit Poisson coefficient");
+  const double boundary_voltage = split_ ? 0. : voltage;
+  std::fill(implicit_diagonal_.begin(), implicit_diagonal_.end(), 0.);
+  std::fill(implicit_source_.begin(), implicit_source_.end(), 0.);
+  for (index_t f = 0; f < nf_; ++f) {
+    const double weight = 1. + implicit_factor_[f];
+    const double rate = implicit_rate_[f];
+    const double boundary = rate*unit_boundary_[f] + p_flux_rate_[f]*weight;
+    const double flux = split_ ? implicit_factor_[f]*laplace_face_[f]*area_[f] : 0.;
+    const index_t lo = low_[f], hi = high_[f];
+    if (lo >= 0) {
+      implicit_diagonal_[lo] += rate;
+      implicit_source_[lo] += boundary_voltage*boundary - voltage*flux;
+    }
+    if (hi >= 0) {
+      implicit_diagonal_[hi] += rate;
+      implicit_source_[hi] += boundary_voltage*boundary + voltage*flux;
+    }
+  }
+  for (index_t c = 0; c < n_; ++c) {
+    if (!gas_[c]) {
+      implicit_diagonal_[c] = p_diagonal_[c];
+      implicit_source_[c] = boundary_voltage*p_diagonal_[c];
+    }
+  }
+  poisson_ = build_multigrid(implicit_conductance_, implicit_diagonal_, &implicit_rate_);
+  implicit_active_ = true;
+}
+
 void Engine::solve_poisson(double time, double voltage) {
   const double boundary_voltage = split_ ? 0. : voltage;
   int bad = 0;
+  if (implicit_active_) {
 #pragma omp parallel for reduction(|: bad) schedule(static)
-  for (index_t c = 0; c < n_; ++c) {
-    poisson_b_[c] = ((gas_[c] ? rho_[c] : 0.) + boundary_voltage*p_source_[c])*volume_[c];
-    if (!std::isfinite(poisson_b_[c])) bad |= 1;
+    for (index_t c = 0; c < n_; ++c) {
+      poisson_b_[c] = (gas_[c] ? rho_[c]*volume_[c] : 0.) + implicit_source_[c];
+      if (!std::isfinite(poisson_b_[c])) bad |= 1;
+    }
+  } else {
+#pragma omp parallel for reduction(|: bad) schedule(static)
+    for (index_t c = 0; c < n_; ++c) {
+      poisson_b_[c] = ((gas_[c] ? rho_[c] : 0.) + boundary_voltage*p_source_[c])*volume_[c];
+      if (!std::isfinite(poisson_b_[c])) bad |= 1;
+    }
   }
   if (!std::isfinite(voltage) || bad) fail(SN_SOLVER, "nonfinite Poisson right-hand side");
   // 初期値: 直近の解の時間外挿（2 次まで）。時刻が重なる場合は次数を下げる。
@@ -544,7 +643,7 @@ void Engine::electric_field(double voltage) {
     double left = lo >= 0 ? u[lo] : 0., right = hi >= 0 ? u[hi] : 0.;
     if (!low_gas_[f]) left = boundary;
     if (!high_gas_[f]) right = boundary;
-    double value = -(right - left)/(distance_[f]*scale);
+    double value = -(right - left)/(field_distance_[f]*scale);
     value *= field_mask_[f] ? 1. : 0.;
     const bool pinned = fixed_[f] != 0;
     if (split_) {
@@ -822,11 +921,12 @@ void Engine::prepare_transport() {
     if (!std::isfinite(value) || value < 0.) invalid |= 1;
   }
   if (invalid) fail(SN_INVALID, "diffusion coefficients must be finite and nonnegative");
+  if (avalanche_) avalanche_gain();
   double transport_max = 0., diffusion_max = 0.;
   const int status = sn_transport_prepare(
       nr_, nz_, nf_, face_velocity_.data(), coefficient_.data(), gas_,
       radial_ids_.data(), axial_ids_.data(), low_, high_, low_gas_, high_gas_, interior_,
-      coefficient_area_, volume_, distance_,
+      coefficient_area_, volume_, distance_, gain_.data(),
       advection_.data(), diffusion_.data(), absorption_.data(), &transport_max, &diffusion_max);
   if (status != SN_OK) fail(status, "nonfinite transport face coefficients");
   transport_limit_ = transport_max > 0. ? 1./transport_max : INF;
@@ -859,8 +959,31 @@ void Engine::prepare_transport() {
   transport_limit_ = std::min(transport_limit_, ion_limit_);
 }
 
-double Engine::dielectric_limit() const {
-  // Python と同じく、移動度 0 の面には最大移動度を使う（電極に接する面の電子も数える）。
+void Engine::avalanche_gain() {
+  // g(x) = x/(1-e^{-x})、x = ν·Δ/v（電子が流出する吸収面だけ）。x < -50 は -50 に揃える。
+  const index_t m = static_cast<index_t>(absorbing_.size());
+  int bad = 0;
+#pragma omp parallel for reduction(|: bad) schedule(static)
+  for (index_t k = 0; k < m; ++k) {
+    const index_t f = absorbing_[k];
+    const double outward = absorbing_sign_[k]*face_velocity_[f];
+    double value = 1.;
+    if (outward > 0.) {
+      const index_t c = absorbing_donor_[k];
+      double frequency = 0.;
+      for (const ElectronTerm& term : electron_terms_) {
+        frequency = frequency + static_cast<double>(term.nu)*mass_action(rates_[term.reaction*n_ + c], c, term.factors);
+      }
+      double x = std::max(frequency*absorbing_width_[k]/outward, -50.);
+      value = std::fabs(x) < 1e-8 ? 1. + .5*x : x/(-std::expm1(-x));
+    }
+    if (!std::isfinite(value)) bad |= 1;
+    gain_[f] = value;
+  }
+  if (bad) fail(SN_NONFINITE, "nonfinite avalanche boundary gain");
+}
+
+double Engine::maximum_face_mobility() const {
   double maximum_mobility = 0.;
 #pragma omp parallel
   {
@@ -870,28 +993,37 @@ double Engine::dielectric_limit() const {
 #pragma omp critical(sn_engine_dielectric)
     maximum_mobility = std::max(maximum_mobility, local);
   }
-  double maximum = 0.;
+  return maximum_mobility;
+}
+
+// 面の Σ|q|μn（Python の electrostatics.face_conduction）。移動度 0 の面には最大移動度を使い、
+// 電極に接する面の電子も数える。
+double Engine::conduction_at(index_t f, double maximum_mobility) const {
   const double* ne = densities_.data();
+  const index_t lo = low_[f], hi = high_[f];
+  double value = 0.;
+  if (area_[f] != 0.) {
+    const double left = lo >= 0 && gas_[lo] ? ne[lo] : 0.;
+    const double right = hi >= 0 && gas_[hi] ? ne[hi] : 0.;
+    const double mobility = face_mobility_[f];
+    value = (mobility > 0. ? mobility : maximum_mobility)*std::max(left, right);
+  }
+  for (index_t s : moving_ions_) {
+    const double left = lo >= 0 ? densities_[s*n_ + lo] : 0.;
+    const double right = hi >= 0 ? densities_[s*n_ + hi] : 0.;
+    value += std::abs(static_cast<double>(charges_[s]))*std::abs(ion_mobility_[s])*std::max(left, right);
+  }
+  return value;
+}
+
+double Engine::dielectric_limit() const {
+  const double maximum_mobility = maximum_face_mobility();
+  double maximum = 0.;
 #pragma omp parallel
   {
     double local = 0.;
 #pragma omp for schedule(static)
-    for (index_t f = 0; f < nf_; ++f) {
-      const index_t lo = low_[f], hi = high_[f];
-      double value = 0.;
-      if (area_[f] != 0.) {
-        const double left = lo >= 0 && gas_[lo] ? ne[lo] : 0.;
-        const double right = hi >= 0 && gas_[hi] ? ne[hi] : 0.;
-        const double mobility = face_mobility_[f];
-        value = (mobility > 0. ? mobility : maximum_mobility)*std::max(left, right);
-      }
-      for (index_t s : moving_ions_) {
-        const double left = lo >= 0 ? densities_[s*n_ + lo] : 0.;
-        const double right = hi >= 0 ? densities_[s*n_ + hi] : 0.;
-        value += std::abs(static_cast<double>(charges_[s]))*std::abs(ion_mobility_[s])*std::max(left, right);
-      }
-      local = std::max(local, value);
-    }
+    for (index_t f = 0; f < nf_; ++f) local = std::max(local, conduction_at(f, maximum_mobility));
 #pragma omp critical(sn_engine_dielectric)
     maximum = std::max(maximum, local);
   }
@@ -952,12 +1084,17 @@ double Engine::chemistry_limit() const {
   return maximum > 0. ? chemistry_fraction_/maximum : INF;
 }
 
-void Engine::prepare(double time, double voltage, double* out) {
+void Engine::prepare(double time, double voltage, double implicit_dt, double* out) {
   double t = now(), t1;
   auto lap = [&](int k) { t1 = now(); timers[k] += t1 - t; t = t1; };
   validate_densities();
   charge_density();
   lap(0);
+  if (semi_implicit_ && implicit_dt > 0.) {
+    if (!std::isfinite(implicit_dt)) fail(SN_SOLVER, "nonfinite semi-implicit time step");
+    build_semi_implicit(voltage, implicit_dt);
+    lap(15);
+  }
   solve_poisson(time, voltage);
   lap(1);
   electric_field(voltage);
@@ -1105,7 +1242,7 @@ bool Engine::try_step(double dt, std::string& reason) {
   }
   timers[12] += now() - t_mark;
   t_mark = now();
-  if (dt > dielectric_limit()*(1. + 1e-12)) {
+  if (!semi_implicit_ && dt > dielectric_limit()*(1. + 1e-12)) {
     reason = "dielectric constraint after reactions";
     return false;
   }
@@ -1242,8 +1379,8 @@ SN_API int sn_engine_load_densities(void* handle, const double* values) {
   return guarded(handle, [&](sn::Engine& e) { e.load_densities(values); });
 }
 
-SN_API int sn_engine_prepare(void* handle, double time, double voltage, double* out) {
-  return guarded(handle, [&](sn::Engine& e) { e.prepare(time, voltage, out); });
+SN_API int sn_engine_prepare(void* handle, double time, double voltage, double implicit_dt, double* out) {
+  return guarded(handle, [&](sn::Engine& e) { e.prepare(time, voltage, implicit_dt, out); });
 }
 
 SN_API int sn_engine_advance(void* handle, double dt, int max_retries, double dt_min, double* out) {
