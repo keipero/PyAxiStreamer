@@ -85,7 +85,7 @@ class _Keep:
 
 
 def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
-                         low_gas, high_gas, interior, area, volume, distance):
+                         low_gas, high_gas, interior, area, volume, distance, gain):
     """_transport_kernel.prepare_coefficients と同じ入出力の C++ 版。"""
     keep = _Keep()
     n_faces = speed.size
@@ -96,7 +96,7 @@ def prepare_coefficients(speed, coefficient, gas, radial, axial, low, high,
           keep(_f64(speed)), keep(_f64(coefficient)), keep(_u8(gas)),
           keep(_i64(radial)), keep(_i64(axial)), keep(_i64(low)), keep(_i64(high)),
           keep(_u8(low_gas)), keep(_u8(high_gas)), keep(_u8(interior)),
-          keep(_f64(area)), keep(_f64(volume)), keep(_f64(distance)),
+          keep(_f64(area)), keep(_f64(volume)), keep(_f64(distance)), keep(_f64(gain)),
           advection.ctypes.data, diffusion.ctypes.data, absorption.ctypes.data,
           ctypes.byref(transport_max), ctypes.byref(diffusion_max),
           message="nonfinite transport face coefficients")
@@ -205,6 +205,6 @@ _SIGNATURES = {
     "sn_mg_configure": [_P, ctypes.c_int, ctypes.c_int, ctypes.c_int],
     "sn_mg_solve": [_P, _P, _P, _D, ctypes.c_int, _P, _P],
     "sn_mg_apply": [_P, _P, _P],
-    "sn_transport_prepare": [_I, _I, _I] + [_P]*13 + [_P]*5,
+    "sn_transport_prepare": [_I, _I, _I] + [_P]*14 + [_P]*5,
     "sn_transport_update": [_I, _I, _I, _I] + [_P]*19 + [_D, _P, _P],
 }

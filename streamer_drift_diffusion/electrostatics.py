@@ -45,6 +45,57 @@ def boundary_values(state, voltage):
     return result
 
 
+CUT_CELL_MINIMUM = .01  # 切断セルの距離の下限（中心間隔に対する比）
+
+
+def electrode_face_distances(grid, gas, config):
+    """Poisson・面電場の離散化距離 [m] を返す。
+
+    既定は grid.distances(gas)（気体間は中心間隔、境界は半セル幅）。config.electrode_cut_cell なら、
+    気体セルと電極セルの間の面だけ、気体セル中心から真の双曲面 (z/b)² - r²/(R b) = 1 までの、
+    両中心を結ぶ線に沿った距離にする。半径面では同じ z で r_s = sqrt(R b ((z/b)² - 1))、
+    軸方向面では同じ r で z_s = b sqrt(1 + r²/(R b))。距離は中心間隔の CUT_CELL_MINIMUM 倍から
+    中心間隔までに収める。
+
+    >>> from streamer_drift_diffusion import SimulationConfig, initialize_simulation
+    >>> config = SimulationConfig(nr=8, nz=12, delta=1e-4, electrode_gap=1e-3, cathode_radius=2e-4,
+    ...                           electrode_cut_cell=True, t_end=0.)
+    >>> state = initialize_simulation(config)
+    >>> grid, gas = state.grid, state.gas_mask
+    >>> cut = electrode_face_distances(grid, gas, config)
+    >>> changed = cut != grid.distances(gas)
+    >>> bool(changed.any()), bool((cut[changed] <= 2*grid.distances(gas)[changed]).all())
+    (True, True)
+    """
+    distance = grid.distances(gas).copy()
+    if not getattr(config, "electrode_cut_cell", False):
+        return distance
+    b, rb = config.electrode_gap, config.cathode_radius*config.electrode_gap
+    radial, axial = grid.face_ids
+    rh, zh = grid.rh, grid.zh
+    # 半径面 (i, j) は低い側セル (i-1, j) と高い側 (i, j) の間。電極は r の小さい側にある。
+    for i in range(1, grid.shape[0]):
+        faces = radial[i]
+        span = rh[i] - rh[i-1]
+        lower_metal = ~gas[i-1] & gas[i]
+        upper_metal = gas[i-1] & ~gas[i]
+        for j in np.flatnonzero(lower_metal | upper_metal):
+            surface = math.sqrt(max(rb*((zh[j]/b)**2 - 1.), 0.))
+            d = rh[i] - surface if lower_metal[j] else surface - rh[i-1]
+            distance[faces[j]] = min(max(d, CUT_CELL_MINIMUM*span), span)
+    # 軸方向面 (k, m) は低い側セル (k, m-1) と高い側 (k, m) の間。電極は z の大きい側にある。
+    for m in range(1, grid.shape[1]):
+        faces = axial[:, m]
+        span = zh[m] - zh[m-1]
+        upper_metal = gas[:, m-1] & ~gas[:, m]
+        lower_metal = ~gas[:, m-1] & gas[:, m]
+        for k in np.flatnonzero(upper_metal | lower_metal):
+            surface = b*math.sqrt(1. + rh[k]**2/rb)
+            d = surface - zh[m-1] if upper_metal[k] else zh[m] - surface
+            distance[faces[k]] = min(max(d, CUT_CELL_MINIMUM*span), span)
+    return distance
+
+
 class PoissonSolver:
     """共有円筒格子上で総電位を直接解くPoissonソルバー。
 
@@ -150,7 +201,9 @@ class PoissonSolver:
             self.laplace_cells = np.array([[laplace_potential(config, r, z) for z in grid.zh] for r in grid.rh])
             self.laplace_face_field = laplace_face_field(grid, low | high, config)
             self.space_charge_potential = np.zeros(grid.shape)
-        self.boundary_rate = grid.area/grid.distances(gas)*(
+        # 面の離散化距離（electrode_cut_cell では針との面を真の表面までの距離にする）。
+        self.distance = electrode_face_distances(grid, gas, config)
+        self.boundary_rate = grid.area/self.distance*(
             (low ^ high) & ~self.insulating_faces & ~self.flux_faces)
         self.diagonal = np.where(gas, grid.sum_faces(self.boundary_rate)/grid.volume, 1/grid.spacing**2)
         self.potential = np.zeros(grid.shape)
@@ -187,7 +240,30 @@ class PoissonSolver:
         faces = self.boundary_rate*boundary_values(self, 1.) + grid.area*self.laplace_gradient*self.flux_faces
         return np.where(self.gas, grid.sum_faces(faces)/grid.volume, self.diagonal)
 
-    def solve(self, rho, voltage):
+    def _semi_implicit_system(self, factor, voltage):
+        """半陰的Poissonの行列と、体積積分した右辺の境界・解析場の部分を返す。
+
+        factor は面ごとの Δt σ/ε₀（無次元）。気体に接する全ての面の結合（内部面の A/d と
+        Dirichlet 面の境界係数、法線電場を固定した面の流束）に (1 + factor) を掛ける。
+        解析Laplace電場に分けるときは、その電場が運ぶ電流による電荷の変化
+        -V Σ_外向き factor·A·E_L を右辺に加える（φ_L 自体の発散は分けない場合と同じく 0 とみなす）。
+        """
+        grid = self.grid
+        weight = 1. + factor
+        low, high = grid.adjacent(self.gas)
+        rate = self.boundary_rate*weight
+        volume_diagonal = np.where(self.gas, grid.sum_faces(rate), self.diagonal*grid.volume)
+        matrix = grid.conductance_matrix(grid.area/grid.distances(self.gas)*(low & high)*weight,
+                                         volume_diagonal.ravel(order='F'))
+        boundary_voltage = 0. if self.analytic_laplace_field else voltage
+        faces = rate*boundary_values(self, 1.) + grid.area*self.laplace_gradient*self.flux_faces*weight
+        source = boundary_voltage*np.where(self.gas, grid.sum_faces(faces), self.diagonal*grid.volume)
+        if self.analytic_laplace_field:
+            flux = factor*self.laplace_face_field*grid.area
+            source = source - voltage*np.where(self.gas, grid.sum_faces(flux, -flux), 0.)
+        return matrix, source
+
+    def solve(self, rho, voltage, factor=None):
         """有限性と残差を検査し、指定した電荷源・電圧の総電位を返す。
 
         Parameters
@@ -196,6 +272,9 @@ class PoissonSolver:
             電荷密度/epsilon0 [V/m²]。有限値が必要で、金属セルの値は源に含めない。
         voltage : float
             電極の印加電圧 [V]。有限値を指定する。
+        factor : ndarray, shape (nfaces,), optional
+            半陰的Poissonの面係数 Δt σ/ε₀（face_conduction()×Δt×e/ε₀）。Noneなら通常のPoisson。
+            指定時は毎回行列を組んで分解する（保持したLU分解は使わない）。
 
         Returns
         -------
@@ -233,16 +312,26 @@ class PoissonSolver:
         """
         if not np.isfinite(voltage) or not np.all(np.isfinite(rho)):
             raise RuntimeError("nonfinite Poisson source or voltage")
+        if factor is not None and not np.all(np.isfinite(factor)):
+            raise RuntimeError("nonfinite semi-implicit Poisson coefficient")
         previous = self.potential.copy()
         boundary_voltage = 0. if self.analytic_laplace_field else voltage
         try:
-            rhs = ((np.where(self.gas, rho, 0.) + boundary_voltage*self.boundary_source)*self.grid.volume).ravel(order='F')
+            if factor is None:
+                matrix = self.matrix
+                rhs = ((np.where(self.gas, rho, 0.) + boundary_voltage*self.boundary_source)*self.grid.volume).ravel(order='F')
+            else:
+                matrix, source = self._semi_implicit_system(factor, voltage)
+                rhs = (np.where(self.gas, rho, 0.)*self.grid.volume + source).ravel(order='F')
             if not np.all(np.isfinite(rhs)):
                 raise RuntimeError('nonfinite Poisson right-hand side')
-            if self._lu is None:
-                self._lu = splu(self.matrix)
-            values = self._lu.solve(rhs)
-            residual = self.matrix@values-rhs
+            if factor is not None:
+                values = splu(matrix).solve(rhs)
+            else:
+                if self._lu is None:
+                    self._lu = splu(self.matrix)
+                values = self._lu.solve(rhs)
+            residual = matrix@values-rhs
             self.residual = float(np.max(np.abs(residual))/max(float(np.max(np.abs(rhs))), np.finfo(float).tiny))
             if not np.all(np.isfinite(values)) or not np.isfinite(self.residual) or self.residual > self.tolerance:
                 raise RuntimeError(f"Poisson solve failed residual check: {self.residual:.6e}")
@@ -282,7 +371,37 @@ class PoissonSolver:
         self._lu = None
 
 
-def calculate_potential(state, config, *, verbose=True, time=0.0, waveform=None):
+def face_conduction(state):
+    """各面の Σ|q|μn [1/(V m s)]（電子は面の移動度×両隣の大きい方の密度、イオンも同様）。
+
+    e/ε₀ を掛けると誘電緩和時間の逆数になる。面積0の対称軸面は電子の分を0、移動度0の面は
+    有効な面の最大移動度を使う（dielectric_limit と同じ規約）。電極内の密度は0なので、
+    電極に接する面は気体側の値になる。
+
+    >>> from streamer_drift_diffusion import SimulationConfig, initialize_simulation
+    >>> state = initialize_simulation(SimulationConfig(nr=2, nz=3, voltage=0., nmax=0.,
+    ...                                                background_ionization=0., t_end=0.))
+    >>> float(face_conduction(state).max())
+    0.0
+    """
+    maximum_mobility = max(float(np.max(state.mobility_r)), float(np.max(state.mobility_z)))
+    electrons = np.where(state.gas_mask, state.ne, 0.)
+    density = np.maximum(*state.grid.adjacent(electrons))
+    density[state.grid.area == 0.] = 0.
+    mobility = state.grid.pack_faces(state.mobility_r, state.mobility_z)
+    conduction = np.where(mobility > 0., mobility, maximum_mobility) * density
+    for field, charge, ion_mobility in getattr(state, "ion_mobilities", ()):
+        ions = np.maximum(*state.grid.adjacent(getattr(state, field)))
+        conduction += abs(charge) * ion_mobility * ions
+    return conduction
+
+
+def semi_implicit_factor(state, config, dt):
+    """半陰的Poissonの面係数 Δt σ/ε₀ = dt·(e/ε₀)·face_conduction() を返す。"""
+    return dt * (config.elementary_charge / config.vacuum_permittivity) * face_conduction(state)
+
+
+def calculate_potential(state, config, *, verbose=True, time=0.0, waveform=None, implicit_dt=None):
     """現在の電荷源と電圧波形から総電位を計算する。
 
     Parameters
@@ -297,6 +416,9 @@ def calculate_potential(state, config, *, verbose=True, time=0.0, waveform=None)
         電圧を評価する時刻 [s]。既定0。
     waveform : VoltageWaveform, optional
         読み込み済みのインパルス波形。Noneなら必要時に設定ファイルを読む。
+    implicit_dt : float, optional
+        config.semi_implicit_fieldのとき、半陰的Poissonに使う刻み [s]（次の更新で使い得る最大の幅）。
+        Noneまたは半陰的でない設定なら通常のPoisson。
 
     Returns
     -------
@@ -330,7 +452,10 @@ def calculate_potential(state, config, *, verbose=True, time=0.0, waveform=None)
     0.0
     """
     voltage = applied_voltage(config, time, waveform=waveform)
-    state.poisson.solve(state.rho, voltage)
+    factor = None
+    if config.semi_implicit_field and implicit_dt is not None:
+        factor = semi_implicit_factor(state, config, implicit_dt)
+    state.poisson.solve(state.rho, voltage, factor)
     return voltage
 
 
@@ -598,7 +723,7 @@ def calculate_electric_field(state, config, *, voltage=None):
     low_gas, high_gas = grid.adjacent(gas)
     low, high = grid.adjacent(poisson.space_charge_potential if split else state.phi)
     low, high = np.where(low_gas, low, boundary), np.where(high_gas, high, boundary)
-    field = -(high-low)/(grid.distances(gas)*scale)
+    field = -(high-low)/(poisson.distance*scale)
     field *= (low_gas | high_gas) & (grid.area > 0.) & ~poisson.insulating_faces
     fixed = poisson.flux_faces & (low_gas | high_gas)
     if split:

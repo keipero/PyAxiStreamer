@@ -1,0 +1,37 @@
+# Komuro et al. 2026 J. Phys. D（doi:10.1088/1361-6463/aea2a4）図 1(a)・表 1 の条件: 乾燥空気 N2:O2 = 8:2、
+# 二重指数インパルス Vmax = 25 kV、Trise = 7.9 ns、Twidth = 35 ns（make_waveform.py で作成、12 kV 到達は 3.031 ns）、
+# ギャップ 13 mm、0.5 mm 双曲線針、一様種 5e3 cm^-3、イオン移動度 2.2e-4。
+# 比較値: 12 kV からの平板到達 t_pri ≈ 10.6 ns、t ≈ 6.9 ns で先端 ≈ 6.4 mm、チャネル ne ≈ 1e14 cm^-3、
+# 速度 1.11 mm/ns・直径 0.52 mm（表 1、25 kV 全ケースの中央値）。
+# 格子: 25 µm を半径 0-2 mm・軸 z = 0-13.25 mm（ギャップ全体）に置き、外側は 1.06 倍ずつ広げる。125x550 = 6.9万セル。
+# 光電離効率は標準の Zheleznyak 値 0.075（Bagheri 2018 case 3 と同じ）。k26_V25_air_25um.toml（0.01）との比較用。係数表はリポジトリ直下から実行して読む。
+nr = 125
+nz = 550
+delta = 25e-6
+electrode_gap = 13e-3
+cathode_radius = 500e-6
+z0 = 12.9e-3
+sr0 = 1e-4
+sz0 = 1e-4
+nmax = 0.0
+background_ionization = 0.0
+voltage_mode = "impulse"
+impulse_peak_voltage = 25000.0
+voltage_waveform_file = "benchmarks/komuro/waveform_V25_rise7.9_width35.txt"
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_5000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+reaction_buffer_height = 0.0012248181668940098  # 上端から針先面 13 mm まで
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 16.0e-9
+output_interval = 0.2e-9
+laplace_flux_boundaries = "outer"
+photoionization_efficiency = 0.075
+initial_uniform_density = 5e9
+analytic_laplace_field = true
+grid_stretch_ratio = 1.06
+radial_uniform_cells = 80
+axial_uniform_cells = [0, 530]
+semi_implicit_field = true
+native_core = true

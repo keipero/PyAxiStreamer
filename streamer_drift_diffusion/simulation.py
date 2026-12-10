@@ -12,10 +12,11 @@ from .reactions import calculate_reaction_coefficients
 from .transport import ElectronTransport
 from .voltage_waveforms import load_voltage_waveform, applied_voltage
 from .output import SimulationOutput
-from .timestepping import TimestepError, timestep_limits, advance_density, validate_densities
+from .timestepping import (TimestepError, timestep_limits, advance_density, validate_densities,
+                           maximum_timestep)
 
 
-def prepare_step(state, config, time, *, waveform=None, verbose=True):
+def prepare_step(state, config, time, *, waveform=None, verbose=True, implicit_dt=None):
     """受理済みの密度から同一時刻の電場・係数を準備する。
 
     Parameters
@@ -30,6 +31,9 @@ def prepare_step(state, config, time, *, waveform=None, verbose=True):
         読み込み済み波形。Noneならインパルス時に設定ファイルを読む。
     verbose : bool, optional
         進捗表示の指定。現在のPoisson LU求解は反復進捗を表示しない。
+    implicit_dt : float, optional
+        config.semi_implicit_fieldのとき、半陰的Poissonの刻み [s]。次の更新はこれ以下の幅で行う。
+        面の移動度は直前の準備の値（1刻み遅れ）を使う。
 
     Returns
     -------
@@ -68,7 +72,8 @@ def prepare_step(state, config, time, *, waveform=None, verbose=True):
     validate_densities(state)
     with np.errstate(over="raise", invalid="raise", divide="raise"):
         calculate_charge_density(state, config)
-        voltage = calculate_potential(state, config, time=time, waveform=waveform, verbose=verbose)
+        voltage = calculate_potential(state, config, time=time, waveform=waveform, verbose=verbose,
+                                      implicit_dt=implicit_dt)
         calculate_electric_field(state, config, voltage=voltage)
         calculate_transport_coefficients(state, config)
         calculate_reaction_coefficients(state)
@@ -171,7 +176,8 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
     """
     config = SimulationConfig() if config is None else config
     state = initialize_simulation(config)
-    transport = ElectronTransport(state, config.delta, gas_density=molecular_density(config))
+    transport = ElectronTransport(state, config.delta, gas_density=molecular_density(config),
+                          avalanche_flux=config.electrode_avalanche_flux)
     waveform = load_voltage_waveform(config.voltage_waveform_file) if config.voltage_mode == "impulse" else None
     interval = config.output_interval
     time, previous_dt, step, output_number = 0.0, None, 0, 1
@@ -181,11 +187,16 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
         from .native_engine import NativeEngine
         engine = NativeEngine(state, config, transport)
 
+    semi_implicit = config.semi_implicit_field
+    # 半陰的Poissonの刻み。次の更新の幅はこれを超えない（超えるなら切り詰める）。
+    implicit_dt = maximum_timestep(config)
+
     def prepare(at):
+        step_dt = implicit_dt if semi_implicit else None
         if engine is None:
-            prepare_step(state, config, at, waveform=waveform, verbose=verbose)
+            prepare_step(state, config, at, waveform=waveform, verbose=verbose, implicit_dt=step_dt)
         else:
-            engine.prepare(at, applied_voltage(config, at, waveform=waveform))
+            engine.prepare(at, applied_voltage(config, at, waveform=waveform), step_dt)
 
     with context as output:
         try:
@@ -207,6 +218,8 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
                         dt, limiting = previous_dt * config.dt_growth_factor, "growth"
                 else:
                     dt, limiting = config.dt, "fixed"
+                if semi_implicit and dt > implicit_dt:
+                    dt, limiting = implicit_dt, "implicit"
                 unclipped_dt = dt
                 next_output = output_number * interval
                 event, event_kind = config.t_end, "t_end"
@@ -241,6 +254,13 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
                 # 丸め誤差分について密度更新やstep加算を繰り返さない。
                 time = event if _same_time(advanced_time, event) else advanced_time
                 step += 1
+                # 端数合わせだけで次の刻みを過度に縮めない。再試行時は縮小値を保持。
+                previous_dt = dt if retries else unclipped_dt
+                if semi_implicit:
+                    # 次の刻みの上限: 増加倍率と、この刻みの物理上限（変化はゆるやか）で抑える。
+                    implicit_dt = maximum_timestep(config)
+                    if config.adaptive_timestep:
+                        implicit_dt = min(implicit_dt, previous_dt*config.dt_growth_factor, limits.dt)
                 prepare(time)
                 if output:
                     output.record_step(step, time, dt, limits,
@@ -257,8 +277,6 @@ def run_simulation(config=None, *, output_dir="outputdata", write_output=True, v
                         print(f"step = {step}, Time = {time * 1e9:.6f} ns, dt = {dt:.6e} s")
                     if at_output:
                         output_number += 1
-                # 端数合わせだけで次の刻みを過度に縮めない。再試行時は縮小値を保持。
-                previous_dt = dt if retries else unclipped_dt
         except (TimestepError, FloatingPointError, RuntimeError) as exc:
             if output:
                 if engine is not None:

@@ -6,7 +6,7 @@ from numbers import Integral, Real
 import numpy as np
 
 from .simulation_types import SimulationConfig, SimulationState, molecular_density
-from .grid import initialize_grid
+from .grid import initialize_grid, load_grid_faces
 from .kinetics import DENSITY_NAMES
 from .electrostatics import PoissonSolver
 from .voltage_waveforms import validate_impulse_parameters
@@ -98,6 +98,14 @@ def validate_config(config):
     cap = config.max_cell_size
     if cap is not None and (not math.isfinite(cap) or cap < config.delta):
         raise ValueError("max_cell_size must be finite and >= delta [m]")
+    if config.grid_faces_file is not None:
+        r_faces, z_faces = load_grid_faces(config.grid_faces_file)
+        for name, faces, count in (("r_faces", r_faces, config.nr), ("z_faces", z_faces, config.nz)):
+            if faces.shape != (count + 1,) or faces[0] != 0. or not np.all(np.diff(faces) > 0.):
+                raise ValueError(f"grid_faces_file {name} must start at 0, increase and have length {count + 1}")
+        smallest = min(np.diff(r_faces).min(), np.diff(z_faces).min())
+        if not math.isclose(smallest, config.delta, rel_tol=1e-6):
+            raise ValueError(f"delta must equal the smallest cell width in grid_faces_file ({smallest:.6g} m)")
     uniform = config.initial_uniform_density
     if not isinstance(uniform, Real) or isinstance(uniform, bool) or not math.isfinite(uniform) or uniform < 0.:
         raise ValueError("initial_uniform_density must be finite and nonnegative [m^-3]")

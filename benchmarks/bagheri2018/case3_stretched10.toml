@@ -1,0 +1,36 @@
+# Bagheri et al. 2018 PSST 27 095002 ケース3（光電離あり）: ケース2と同じ背景 ne = ni = 1e9 m^-3、
+# Zheleznyak 光電離を Bourdon 3項 Helmholtz 近似で（ξ ν_u/ν_i = 0.075、p_q = 40 mbar、本体は 1 atm・p_O2 = 152 Torr）。
+# 係数表は make_table.py --photo（電離 α·μE·ne を光電離源とする）。
+# 10 µm: 軸から 1.2 mm まで等間隔、外側は 1.06 倍 (192x1250 = 24万セル)。半陰的電場・C++ 計算核で計算する。
+# 論文の値（図13-15、CWI・DE、v = 0.06 cm/ns）: L-vt = 0.29 (0 ns), 0.23 (1), 0.21 (2), 0.20 (4), 0.175 (6),
+# 0.16 (8), 0.155 (10), 0.16 (12), 0.185 (14), 0.215 (15)。Emax は L = 0.33 cm で約 132、L = 0.45-1.0 cm で約 121-122 kV/cm。
+# 先端半径は L = 0.4-0.5 cm で約 0.03 cm、L = 1.1 cm で約 0.046 cm。
+nr = 192
+nz = 1250
+delta = 10e-6
+grid_stretch_ratio = 1.06
+radial_uniform_cells = 120
+t_end = 16e-9
+electrode_gap = 12.5e-3
+cathode_radius = 500e-6
+z0 = 10e-3
+sr0 = 0.28284271e-3
+sz0 = 0.28284271e-3
+nmax = 5e18
+initial_uniform_density = 1e9
+background_ionization = 0.0
+voltage_mode = "dc"
+voltage = 18750.0
+electron_diffusion = 0.0
+chemistry_table = "bagheri_table_photo.json"
+positive_ion_mobility = 0.0
+negative_ion_mobility = 0.0
+adaptive_timestep = true
+dt = 1e-12
+dt_max = 5e-13
+output_interval = 1e-9
+laplace_flux_boundaries = "outer"
+analytic_laplace_field = true
+photoionization_efficiency = 0.075
+semi_implicit_field = true
+native_core = true

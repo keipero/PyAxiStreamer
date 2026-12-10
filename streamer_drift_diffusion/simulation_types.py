@@ -121,6 +121,18 @@ class SimulationConfig:
     reaction_buffer_height : float, optional
         上端から下向きにこの厚さ [m] の層で、反応・光電離（発光と吸収）・背景電離を止める。
         輸送とイオン移動は続ける。電極胴体が上端を横切る角での人為的な放電を抑える。既定0。
+    electrode_avalanche_flux : bool, optional
+        Trueなら、電極・境界の吸収面から電子が流出する面の移流流出に g(x) = x/(1-e^{-x}) を掛ける。
+        x = ν·Δ/v は、気体側セルの電子の正味の生成頻度 ν（電子を反応物とする反応の正味）、
+        面に垂直なセル幅 Δ、面での流出速度 v から作る。セル内でなだれが e^{αΔ} 倍に増えて電極へ
+        流れ込む一次元の定常解と一致し、α·Δ > 1 でもセル内の電子が数値的に増え続けない
+        （一次風上の流出 v·n では α·Δ > 1 で定常解がない）。陽的な刻みの上限にも同じ係数を入れる。
+        既定Falseは従来の v·n。
+    electrode_cut_cell : bool, optional
+        Trueなら、Poissonの行列と面の法線電場で、気体セルと針（電極セル）の間の面の距離を
+        「気体セル中心から面までの半セル幅」ではなく「両中心を結ぶ線が真の双曲面と交わる点までの距離」
+        にする（Shortley–Weller の切断セル。面積・体積は変えない）。階段状の針の角で電位0の面が
+        ずれることによる電場の誤差を減らす。距離は中心間隔の1%を下限とする。接地面・外端は従来どおり。
     analytic_laplace_field : bool, optional
         Trueなら電場を「双曲線電極の解析Laplace電場（面中心で解析微分）」と
         「電極・境界電圧0で解いた空間電荷電場」の和とする（Komuroらの φ = φ_L + φ_p）。
@@ -137,6 +149,16 @@ class SimulationConfig:
         stop以降は上向きに等比で広がる。Noneなら全て幅delta。
     max_cell_size : float, optional
         伸張したセル幅の上限 [m]。delta以上。Noneなら上限なし。
+    grid_faces_file : str, optional
+        面座標を直接与える.npz（配列r_faces（長さnr+1）とz_faces（長さnz+1）、0から単調増加 [m]）。
+        指定するとgrid_stretch_ratio・radial_uniform_cells・axial_uniform_cells・max_cell_sizeは使わず、
+        deltaは最小のセル幅に一致させる。Noneなら上の等比伸張で作る。
+    native_core : bool, optional
+        Trueなら1ステップの計算をC++エンジン（cpp/）で行う。
+    semi_implicit_field : bool, optional
+        Trueなら電場を半陰的に解く: -∇·[(1 + Δt σ/ε₀)∇φ] = ρ/ε₀。σは面の伝導率
+        e(μₑnₑ + Σ|q|μᵢnᵢ)（移動度は前の刻みの値）、Δtはその刻みで使い得る最大の幅。
+        電流による電荷の変化を電場に先取りするので、誘電緩和時間の刻み制限を外せる。既定False。
 
     Notes
     -----
@@ -199,12 +221,16 @@ class SimulationConfig:
     laplace_flux_boundaries: Literal["none", "outer", "outer_and_top"] = "none"  # 解析Laplace電場で法線電場を固定する外端
     electrode_contact_radius: float | None = None  # 上端で電極電位に固定する半径 [m]。Noneは自動
     reaction_buffer_height: float = 0.0  # 上端の反応停止層の厚さ [m]
+    electrode_avalanche_flux: bool = False  # 吸収面の電子流出にセル内のなだれ増倍 x/(1-e^-x) を含める
+    electrode_cut_cell: bool = False  # Poisson・面電場で針の境界を真の双曲面の位置に置く（Shortley–Weller）
     analytic_laplace_field: bool = False  # 解析Laplace電場＋数値空間電荷電場に分ける
     grid_stretch_ratio: float = 1.0  # 等間隔帯の外でセル幅をセルごとに何倍にするか（1以上）
     radial_uniform_cells: int | None = None  # 軸から幅deltaにする半径方向のセル数。Noneは全て等間隔
     axial_uniform_cells: tuple[int, int] | None = None  # 幅deltaにする軸方向セルの範囲(start, stop)。Noneは全て等間隔
     max_cell_size: float | None = None  # 伸張したセル幅の上限 [m]。Noneは上限なし
+    grid_faces_file: str | None = None  # 面座標r_faces・z_facesを持つ.npz。指定時は伸張設定より優先
     native_core: bool = False  # Trueなら1ステップの計算をC++エンジン（cpp/）で行う
+    semi_implicit_field: bool = False  # Trueなら半陰的Poissonで誘電緩和の刻み制限を外す
 
 
 def molecular_density(config):

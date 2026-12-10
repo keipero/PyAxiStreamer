@@ -18,7 +18,7 @@ import numpy as np
 from . import native
 from .electrostatics import boundary_values
 from .simulation_types import molecular_density
-from .timestepping import TimestepError, TimestepLimits
+from .timestepping import TimestepError, select_timestep
 
 _P = ctypes.c_void_p
 _D = ctypes.c_double
@@ -31,7 +31,7 @@ _SIGNATURES = {
     "sn_engine_set_array": ([_P, ctypes.c_char_p, ctypes.c_int, _P, _I], ctypes.c_int),
     "sn_engine_initialize": ([_P], ctypes.c_int),
     "sn_engine_load_densities": ([_P, _P], ctypes.c_int),
-    "sn_engine_prepare": ([_P, _D, _D, _P], ctypes.c_int),
+    "sn_engine_prepare": ([_P, _D, _D, _D, _P], ctypes.c_int),
     "sn_engine_advance": ([_P, _D, ctypes.c_int, _D, _P], ctypes.c_int),
     "sn_engine_diagnostics": ([_P, _P], ctypes.c_int),
     "sn_engine_output_size": ([_P, ctypes.c_char_p, _P], ctypes.c_int),
@@ -115,16 +115,19 @@ class NativeEngine:
             "e_over_eps": config.elementary_charge/config.vacuum_permittivity,
             "elementary_charge": config.elementary_charge, "split": float(split),
             "poisson_tolerance": config.poisson_tolerance,
+            "semi_implicit": float(config.semi_implicit_field),
             "background_ionization": config.background_ionization, "config_dt": config.dt,
             "nitrogen_fraction": config.nitrogen_fraction, "oxygen_fraction": config.oxygen_fraction,
             "chemistry_fraction": config.dt_chemistry_fraction,
             "photo_yield": photo._yield,
             "ion_field_scale": transport._ion_field_scale or 0.,
             "index_o2": names.index("o2"), "index_n2p": names.index("n2p"), "index_o2p": names.index("o2p"),
+            "avalanche_flux": float(transport.avalanche_flux),
         }
         zeros_cells, zeros_faces = np.zeros(grid.n_cells), np.zeros(grid.n_faces)
         arrays = {
             "volume": _flat(grid.volume), "area": grid.area, "distance": distance,
+            "field_distance": poisson.distance,
             "low": grid.low, "high": grid.high, "gas": _flat(gas), "low_gas": low_gas,
             "high_gas": high_gas, "interior": interior, "reaction_mask": _flat(state.reaction_mask),
             "field_mask": (low_gas | high_gas) & (grid.area > 0.) & ~poisson.insulating_faces,
@@ -136,6 +139,7 @@ class NativeEngine:
             "boundary_sources": transport._boundary_sources, "boundary_kind": grid.boundary_kind,
             "p_conductance": conductance*interior, "p_diagonal": _flat(poisson.diagonal*grid.volume),
             "p_boundary_rate": poisson.boundary_rate, "p_source": _flat(poisson.boundary_source),
+            "p_flux_rate": grid.area*poisson.laplace_gradient*poisson.flux_faces,
             "laplace_cells": _flat(poisson.laplace_cells) if split else zeros_cells,
             "laplace_face_field": poisson.laplace_face_field if split else zeros_faces,
             "laplace_gradient": poisson.laplace_gradient,
@@ -150,6 +154,9 @@ class NativeEngine:
             "photo_wall_rate": np.where(boundary & ~open_faces, conductance, 0.),
             "photo_open_area": grid.area*open_faces,
             "densities": self._densities(), "electron_losses": state.electron_losses,
+            "face_mobility": grid.pack_faces(state.mobility_r, state.mobility_z),
+            "absorbing_faces": transport._absorbing, "absorbing_donor": transport._absorbing_donor,
+            "absorbing_sign": transport._absorbing_sign, "absorbing_width": transport._absorbing_width,
         }
         for name, value in scalars.items():
             self._call("sn_engine_set_scalar", name.encode(), float(value))
@@ -193,10 +200,14 @@ class NativeEngine:
         values = np.ascontiguousarray(self._densities())
         self._call("sn_engine_load_densities", values.ctypes.data)
 
-    def prepare(self, time, voltage):
-        """prepare_step と timestep_limits の物理計算。刻みの上限を返す。"""
+    def prepare(self, time, voltage, implicit_dt=None):
+        """prepare_step と timestep_limits の物理計算。刻みの上限を返す。
+
+        implicit_dt は半陰的 Poisson の刻み（config.semi_implicit_field のとき）。None なら通常の Poisson。
+        """
         out = np.zeros(6)
-        self._call("sn_engine_prepare", float(time), float(voltage), out.ctypes.data)
+        step = 0. if implicit_dt is None else float(implicit_dt)
+        self._call("sn_engine_prepare", float(time), float(voltage), step, out.ctypes.data)
         transport_limit, dielectric, chemistry, diffusion = map(float, out[:4])
         self.poisson_iterations, self.photo_iterations = int(out[4]), int(out[5])
         self._limits = (transport_limit, dielectric, chemistry, diffusion)
@@ -206,16 +217,8 @@ class NativeEngine:
         """timestep_limits と同じ規則で TimestepLimits を作る。"""
         config = self.config
         transport_limit, dielectric, chemistry, diffusion = self._limits
-        values = {"cfl": config.dt_cfl_number*transport_limit, "dielectric": dielectric,
-                  "chemistry": chemistry, "diffusion": diffusion}
-        if any(math.isnan(x) or x <= 0 for x in values.values()):
-            raise TimestepError("invalid timestep constraint")
-        limiting = min(values, key=lambda name: values[name])
-        dt = config.dt_safety_factor*values[limiting]
-        maximum = config.dt if not config.adaptive_timestep or config.dt_max is None else config.dt_max
-        if dt >= maximum:
-            dt, limiting = maximum, "dt_max"
-        return TimestepLimits(**values, dt=dt, limiting=limiting)
+        return select_timestep({"cfl": config.dt_cfl_number*transport_limit, "dielectric": dielectric,
+                                "chemistry": chemistry, "diffusion": diffusion}, config)
 
     def advance(self, dt):
         """advance_density と同じ。受理した刻みと再試行回数を返す。"""

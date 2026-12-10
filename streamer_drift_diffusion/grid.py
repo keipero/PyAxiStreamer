@@ -30,6 +30,12 @@ def _axis_coordinates(count, delta, uniform, ratio, cap):
     return faces, centers, widths
 
 
+def load_grid_faces(path):
+    """grid_faces_fileから半径・軸方向の面座標 (r_faces, z_faces) [m] を読む。"""
+    with np.load(path) as data:
+        return np.asarray(data["r_faces"], float), np.asarray(data["z_faces"], float)
+
+
 def face_coordinates(config):
     """設定から半径・軸方向の(面座標, セル中心, セル幅)を返す。
 
@@ -46,6 +52,7 @@ def face_coordinates(config):
 
     Notes
     -----
+    grid_faces_fileを指定した場合はその面座標をそのまま使う。
     radial_uniform_cellsがNoneなら半径方向は全て等間隔。整数nなら軸から
     n個のセルが幅deltaで、その外側はセルごとにgrid_stretch_ratio倍に広がる。
     axial_uniform_cellsは(start, stop)で、その範囲のセルが幅delta、
@@ -60,6 +67,9 @@ def face_coordinates(config):
     >>> r_faces.tolist(), dr.tolist(), z_faces.tolist()
     ([0.0, 1.0, 2.0, 4.0, 8.0], [1.0, 1.0, 2.0, 4.0], [0.0, 1.0, 2.0, 3.0])
     """
+    if config.grid_faces_file is not None:
+        return tuple((faces, .5*(faces[:-1] + faces[1:]), np.diff(faces))
+                     for faces in load_grid_faces(config.grid_faces_file))
     ratio, cap = config.grid_stretch_ratio, config.max_cell_size
     radial = config.radial_uniform_cells
     axial = config.axial_uniform_cells

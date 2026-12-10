@@ -164,6 +164,12 @@ class MassActionMechanism:
                 raise ValueError("invalid number of analytic rate definitions")
             if any(orders[i, 0] for i, _ in self.analytic_rates):
                 raise ValueError("electron-impact reactions require tabulated coefficients")
+        # 電子を反応物とする反応の (反応, 電子の正味の変化, 電子を1つ除いた密度因子)
+        self._electron_terms = tuple(
+            (reaction, int(net[reaction, 0]),
+             _nonzero_terms(orders[reaction] - np.eye(1, orders.shape[1], 0)[0]))
+            for reaction in np.flatnonzero((orders[:, 0] > 0) & (net[:, 0] != 0))
+        )
         self._loss_factors = []
         for species, changes in enumerate(self._changes):
             terms = []
@@ -231,6 +237,13 @@ class MassActionMechanism:
                              for i, nu, factors in terms)[state.gas_mask]))
             for terms in self._loss_factors
         )
+
+    def electron_frequency(self, state):
+        """電子を反応物とする反応による電子の正味の生成頻度 [s^-1]（生成は正、消費は負）。"""
+        densities = tuple(getattr(state, name) for name in self.density_names)
+        rates = self._rates(state)
+        return sum((nu * _mass_action(rates[i], densities, factors) for i, nu, factors in self._electron_terms),
+                   np.zeros_like(state.ne))
 
     def _rates(self, state):
         if self.tabulated:

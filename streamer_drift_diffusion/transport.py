@@ -5,6 +5,29 @@ import numpy as np
 from ._transport_kernel import prepare_coefficients, transport_update
 
 
+def avalanche_factor(x):
+    """吸収面の流出係数 g(x) = x/(1-e^{-x})（g(0) = 1）。
+
+    セル内で電子が e^{x} 倍に増えて（x < 0 なら減って）壁へ流れ込む一次元の定常解では、
+    壁の流束がセル平均密度×速度の g(x) 倍になる。x < -50 は -50 に揃える（g ≈ 1e-20）。
+
+    >>> [round(float(v), 6) for v in avalanche_factor(np.array([0., 1e-9, 1., -1., 10.]))]
+    [1.0, 1.0, 1.581977, 0.581977, 10.000454]
+    """
+    x = np.maximum(np.asarray(x, dtype=float), -50.)
+    small = np.abs(x) < 1e-8
+    safe = np.where(small, 1., x)
+    return np.where(small, 1. + .5*x, safe/(-np.expm1(-safe)))
+
+
+def electron_frequency(state):
+    """電子を反応物とする反応による電子の正味の生成頻度 [s^-1]（電離 − 付着・再結合）。"""
+    if state.reaction_rates is not None:
+        return state.chemistry.mechanism.electron_frequency(state)
+    k_o2 = state.k1 if state.k1_o2 is None else state.k1_o2
+    return state.k1*state.n2 + k_o2*state.o2 - state.k2*state.o2 - state.k3*state.o2**2
+
+
 def _centered_stencil(gas):
     """各方向で中心と両隣が気体にあるセルを返す。"""
     radial = np.zeros_like(gas)
@@ -74,7 +97,7 @@ class ElectronTransport:
     >>> float(losses.sum())
     0.0
     """
-    def __init__(self, state, spacing, *, gas_density=None):
+    def __init__(self, state, spacing, *, gas_density=None, avalanche_flux=False):
         """共有格子から、固定の面分類・距離・境界写しの対応を準備する。
 
         Parameters
@@ -127,6 +150,18 @@ class ElectronTransport:
                     copy = self.boundary[face] & self.interior[source] & (grid.area[face] > 0.)
                     self._boundary_sources[face[copy]] = source[copy]
         self._copy_faces = np.flatnonzero(self._boundary_sources >= 0)
+        # 吸収面のなだれ係数（electrode_avalanche_flux）。面に垂直な気体側セルの幅を持つ。
+        self.avalanche_flux = bool(avalanche_flux)
+        self._unit_gain = np.ones(grid.area.size)
+        self.boundary_gain = self._unit_gain
+        absorbing = self.boundary & (self._coefficient_area > 0.)
+        self._absorbing = np.flatnonzero(absorbing)
+        donor = np.where(self.low_gas, grid.low, grid.high)[self._absorbing]
+        self._absorbing_donor = donor
+        self._absorbing_sign = np.where(self.low_gas[self._absorbing], 1., -1.)
+        i, j = donor % grid.shape[0], donor // grid.shape[0]
+        axial_face = self._absorbing < grid.face_ids[1].size
+        self._absorbing_width = np.where(axial_face, grid.dz[j], grid.dr[i])
         if state.ion_mobilities and gas_density is None:
             raise ValueError("ion drift requires gas_density [m^-3] to convert Td to V/m")
         self._ion_field_scale = None if gas_density is None else float(gas_density) * 1e-21
@@ -189,17 +224,31 @@ class ElectronTransport:
         coefficient = np.where(self.gas, state.de, 0.)
         if np.any(~np.isfinite(coefficient)) or np.any(coefficient < 0):
             raise ValueError("diffusion coefficients must be finite and nonnegative")
+        self.boundary_gain = self._avalanche_gain(state, speed) if self.avalanche_flux else self._unit_gain
         (self.advection_rates, self.diffusion_rates, self.boundary_rates,
          transport_max, diffusion_max) = prepare_coefficients(
             speed, coefficient.ravel(order="F"), self._gas_flat, *grid.face_ids,
             grid.low, grid.high, self.low_gas, self.high_gas, self.interior,
-            self._coefficient_area, self._volume, self.distance,
+            self._coefficient_area, self._volume, self.distance, self.boundary_gain,
         )
         self.transport_limit = 1./transport_max if transport_max > 0. else math.inf
         self.diffusion_limit = 1./diffusion_max if diffusion_max > 0. else math.inf
         self._prepare_ions(state)
         self.transport_limit = min(self.transport_limit, self.ion_limit)
         return self
+
+    def _avalanche_gain(self, state, speed):
+        """吸収面ごとの g(ν·Δ/v)。電子が流出する面だけ1以外になる。"""
+        gain = self._unit_gain.copy()
+        outward = self._absorbing_sign*speed[self._absorbing]
+        positive = outward > 0.
+        if np.any(positive):
+            frequency = electron_frequency(state).ravel(order="F")[self._absorbing_donor[positive]]
+            x = frequency*self._absorbing_width[positive]/outward[positive]
+            gain[self._absorbing[positive]] = avalanche_factor(x)
+        if not np.all(np.isfinite(gain)):
+            raise FloatingPointError("nonfinite avalanche boundary gain")
+        return gain
 
     def _prepare_ions(self, state):
         """面の電場からイオンの体積流量 [m³/s]（2π省略）と、その陽的な上限刻みを求める。

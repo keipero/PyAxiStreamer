@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+from .electrostatics import face_conduction
 from .kinetics import DENSITY_NAMES
 from .simulation_types import molecular_density
 from .transport import ElectronTransport
@@ -197,16 +198,7 @@ def dielectric_limit(state, config):
     >>> dielectric_limit(state, config)
     inf
     """
-    maximum_mobility = max(float(np.max(state.mobility_r)), float(np.max(state.mobility_z)))
-    electrons = np.where(state.gas_mask, state.ne, 0.)
-    density = np.maximum(*state.grid.adjacent(electrons))
-    density[state.grid.area == 0.] = 0.
-    mobility = state.grid.pack_faces(state.mobility_r, state.mobility_z)
-    mobility_density = np.where(mobility > 0., mobility, maximum_mobility) * density
-    for field, charge, ion_mobility in getattr(state, "ion_mobilities", ()):
-        ions = np.maximum(*state.grid.adjacent(getattr(state, field)))
-        mobility_density += abs(charge) * ion_mobility * ions
-    maximum = float(np.max(mobility_density))
+    maximum = float(np.max(face_conduction(state)))
     maximum *= config.elementary_charge / config.vacuum_permittivity
     return 1. / maximum if maximum > 0 else math.inf
 
@@ -311,18 +303,42 @@ def timestep_limits(state, config, *, transport=None):
     >>> dt == config.dt, retries
     (True, 0)
     """
-    transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config))
+    transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config),
+                          avalanche_flux=config.electrode_avalanche_flux)
                  if transport is None else transport)
     transport.prepare(state)
-    values: dict[str, float] = {"cfl": config.dt_cfl_number*transport.transport_limit,
-                                "dielectric": dielectric_limit(state, config),
-                                "chemistry": chemistry_limit(state, config),
-                                "diffusion": transport.diffusion_limit}
+    return select_timestep({"cfl": config.dt_cfl_number*transport.transport_limit,
+                            "dielectric": dielectric_limit(state, config),
+                            "chemistry": chemistry_limit(state, config),
+                            "diffusion": transport.diffusion_limit}, config)
+
+
+def maximum_timestep(config):
+    """設定上の刻みの上限 [s]。適応刻みはdt_max（Noneならdt）、固定刻みはdt。"""
+    return config.dt if not config.adaptive_timestep or config.dt_max is None else config.dt_max
+
+
+def select_timestep(values, config):
+    """各物理上限 [s] の最小へ安全係数と設定上限を適用し、TimestepLimitsにする。
+
+    config.semi_implicit_fieldでは誘電緩和の上限を記録だけして選択から外す。
+
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> values = {"cfl": 1e-11, "dielectric": 1e-13, "chemistry": 2e-12, "diffusion": 1e-9}
+    >>> config = SimulationConfig(adaptive_timestep=True, dt_max=1e-11)
+    >>> select_timestep(values, config).limiting
+    'dielectric'
+    >>> from dataclasses import replace
+    >>> select_timestep(values, replace(config, semi_implicit_field=True)).limiting
+    'chemistry'
+    """
+    values = dict(values)
     if any(math.isnan(x) or x <= 0 for x in values.values()):
         raise TimestepError("invalid timestep constraint")
-    limiting = min(values, key=lambda name: values[name])
+    candidates = [name for name in values if not (config.semi_implicit_field and name == "dielectric")]
+    limiting = min(candidates, key=lambda name: values[name])
     dt = config.dt_safety_factor * values[limiting]
-    maximum = config.dt if not config.adaptive_timestep or config.dt_max is None else config.dt_max
+    maximum = maximum_timestep(config)
     if dt >= maximum:
         dt, limiting = maximum, "dt_max"
     return TimestepLimits(**values, dt=dt, limiting=limiting)
@@ -382,7 +398,8 @@ def advance_density(state, config, dt, *, transport=None, prepared=False):
     """
     from .reactions import apply_reactions
 
-    transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config))
+    transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config),
+                          avalanche_flux=config.electrode_avalanche_flux)
                  if transport is None else transport)
     if not prepared:
         transport.prepare(state)
@@ -402,7 +419,7 @@ def advance_density(state, config, dt, *, transport=None, prepared=False):
                     raise TimestepError("chemistry constraint after transport")
                 apply_reactions(state, config, dt=dt)
                 validate_densities(state)
-                if dt > dielectric_limit(state, config) * (1 + 1e-12):
+                if not config.semi_implicit_field and dt > dielectric_limit(state, config) * (1 + 1e-12):
                     raise TimestepError("dielectric constraint after reactions")
             state.electron_losses[:] += losses
             return dt, retries

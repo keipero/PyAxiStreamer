@@ -1,4 +1,6 @@
 """等比伸張した不等間隔格子: 幾何、等間隔との一致、輸送の参照実装、Poissonの収束次数。"""
+import os
+import tempfile
 import unittest
 from dataclasses import replace
 
@@ -73,6 +75,28 @@ class GeometryTests(unittest.TestCase):
                           dict(axial_uniform_cells=(0, 15)), dict(max_cell_size=5e-5)):
             with self.subTest(**overrides), self.assertRaises(ValueError):
                 validate_config(stretched(**overrides))
+
+    def test_grid_faces_file_reproduces_given_faces(self):
+        reference = stretched()
+        (rf, rh, dr), (zf, zh, dz) = face_coordinates(reference)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "faces.npz")
+            np.savez(path, r_faces=rf, z_faces=zf)
+            config = stretched(grid_stretch_ratio=1., radial_uniform_cells=None,
+                               axial_uniform_cells=None, grid_faces_file=path)
+            validate_config(config)
+            for given, expected in zip(face_coordinates(config), ((rf, rh, dr), (zf, zh, dz))):
+                for a, b in zip(given, expected):
+                    assert_allclose(a, b, rtol=1e-12)
+            assert_allclose(CylindricalGrid(config).volume, CylindricalGrid(reference).volume, rtol=1e-12)
+            bad = {"r_faces": rf[:-1], "z_faces": zf}, {"r_faces": rf, "z_faces": zf[::-1]}
+            for i, arrays in enumerate(bad):
+                bad_path = os.path.join(folder, f"bad{i}.npz")
+                np.savez(bad_path, **arrays)
+                with self.subTest(i=i), self.assertRaises(ValueError):
+                    validate_config(replace(config, grid_faces_file=bad_path))
+            with self.assertRaises(ValueError):
+                validate_config(replace(config, delta=2e-4))
 
     def test_distances_use_center_spacing_and_half_widths(self):
         state = initialize_simulation(stretched())

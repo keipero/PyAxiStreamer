@@ -1,13 +1,15 @@
-"""Bagheri et al. (2018) テストケース1を実行する。
+"""Bagheri et al. (2018) テストケース1・3を実行する。
 
     python benchmarks/bagheri2018/run.py 設定.toml 出力フォルダ
 
 本体は変更せず、このスクリプト内だけで次を差し替える。
   * 解析Laplace電場: 平行平板（上端 z=L が電圧V、下端 z=0 が接地）の一様電場 φ_L = z/L
   * 初期種: Gaussianは正イオンだけ。電子は背景の一様密度（initial_uniform_density）のみ
-  * 光電離: 計算しない（係数表に光電離反応はなく、Helmholtz求解の時間も省く）
+  * 光電離: 係数表に光電離反応の印がなければ計算しない（ケース1。Helmholtz求解の時間も省く）。
+    印があれば（ケース3、make_table.py --photo）本体の3項Bourdon Helmholtz近似で計算する。
 設定は analytic_laplace_field=true かつ 領域の高さ = electrode_gap（全域が気体）とする。
 """
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -40,7 +42,6 @@ def no_photoionization(self, impact, *, return_components=False):
     return (self.rate, np.zeros((3, *self.rate.shape))) if return_components else self.rate
 
 
-photoionization.PhotoionizationSolver.solve = no_photoionization
 
 _initialize = simulation.initialize_simulation
 
@@ -66,10 +67,15 @@ def load_config(path):
 
 if __name__ == "__main__":
     config = load_config(sys.argv[1])
+    table = json.loads(Path(config.chemistry_table).read_text(encoding="utf-8"))
+    photo = any(table["mechanism"].get("photoionizing", []))
+    if not photo:
+        photoionization.PhotoionizationSolver.solve = no_photoionization
     grid = CylindricalGrid(config)
     if not config.analytic_laplace_field or not np.isclose(grid.height, config.electrode_gap, rtol=1e-12):
         raise SystemExit("set analytic_laplace_field = true and make the grid height equal electrode_gap")
     print(f"grid {config.nr}x{config.nz} = {config.nr*config.nz} cells, "
           f"radius {grid.radius*1e3:.3f} mm, height {grid.height*1e3:.3f} mm, "
-          f"dr {grid.dr.min()*1e6:.2f}-{grid.dr.max()*1e6:.1f} um", flush=True)
+          f"dr {grid.dr.min()*1e6:.2f}-{grid.dr.max()*1e6:.1f} um, photoionization {'on' if photo else 'off'}",
+          flush=True)
     simulation.run_simulation(config, output_dir=sys.argv[2])
