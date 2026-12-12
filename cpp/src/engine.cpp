@@ -164,6 +164,9 @@ class Engine {
   const double *dr_ = nullptr, *dz_ = nullptr, *rh_ = nullptr;
   const index_t *low_ = nullptr, *high_ = nullptr, *boundary_kind_ = nullptr, *boundary_sources_ = nullptr;
   const std::uint8_t *gas_ = nullptr, *low_gas_ = nullptr, *high_gas_ = nullptr, *interior_ = nullptr;
+  // 接地平板で電子・イオンを法線勾配0にする面（plate_species_neumann）
+  const std::uint8_t* plate_neumann_ = nullptr;
+  std::vector<index_t> plate_faces_;
   const std::uint8_t *reaction_mask_ = nullptr, *field_mask_ = nullptr, *fixed_ = nullptr, *centered_ = nullptr;
   const double *unit_boundary_ = nullptr, *coefficient_area_ = nullptr;
   const double *p_source_ = nullptr, *laplace_cells_ = nullptr, *laplace_face_ = nullptr, *laplace_gradient_ = nullptr;
@@ -173,6 +176,7 @@ class Engine {
   // 定数
   double scale_ = 0., density_ = 0., e_over_eps_ = 0., charge_unit_ = 0.;
   bool split_ = false;
+  double photo_tolerance_ = 1e-10;
   double poisson_tolerance_ = 1e-10, background_ = 0., config_dt_ = 1., f_n2_ = 0., f_o2_ = 0.;
   double chemistry_fraction_ = .1, photo_yield_ = 0., ion_field_scale_ = 0.;
   index_t i_o2_ = 2, i_n2p_ = 3, i_o2p_ = 4;
@@ -306,6 +310,9 @@ void Engine::initialize() {
   low_gas_ = U("low_gas", nf_).data();
   high_gas_ = U("high_gas", nf_).data();
   interior_ = U("interior", nf_).data();
+  plate_neumann_ = U("plate_neumann", nf_).data();
+  plate_faces_.clear();
+  for (index_t f = 0; f < nf_; ++f) if (plate_neumann_[f]) plate_faces_.push_back(f);
   reaction_mask_ = U("reaction_mask", n_).data();
   field_mask_ = U("field_mask", nf_).data();
   fixed_ = U("fixed_faces", nf_).data();
@@ -328,6 +335,7 @@ void Engine::initialize() {
   charge_unit_ = S("elementary_charge");
   split_ = S("split") != 0.;
   poisson_tolerance_ = S("poisson_tolerance");
+  photo_tolerance_ = S("photo_tolerance");
   background_ = S("background_ionization");
   config_dt_ = S("config_dt");
   chemistry_fraction_ = S("chemistry_fraction");
@@ -605,7 +613,12 @@ void Engine::solve_poisson(double time, double voltage) {
   const int status = poisson_->solve(poisson_b_.data(), poisson_x_.data(), poisson_tolerance_, 2000,
                                      &iterations, &residual);
   poisson_iterations_ = iterations;
-  if (status != SN_OK) fail(SN_SOLVER, "Poisson multigrid failed residual check: " + std::to_string(residual));
+  if (status != SN_OK) {
+    char buffer[96];
+    std::snprintf(buffer, sizeof buffer, "%.3e after %d iterations (tolerance %.1e)", residual, iterations,
+                  poisson_tolerance_);
+    fail(SN_SOLVER, std::string("Poisson multigrid failed residual check: ") + buffer);
+  }
   // 履歴（新しい順に 3 個まで。古い配列を使い回す）
   if (!history_.empty() && history_time_[0] == time) {
     copy_parallel(poisson_x_, history_[0]);
@@ -871,10 +884,15 @@ void Engine::photoionization() {
   for (int k = 0; k < 3; ++k) {
     int iterations = 0;
     double residual = 0.;
-    const int status = photo_[k]->solve(photo_rhs_.data(), photo_solution_[k].data(), 1e-10, 2000,
+    const int status = photo_[k]->solve(photo_rhs_.data(), photo_solution_[k].data(), photo_tolerance_, 2000,
                                         &iterations, &residual);
     photo_iterations_ += iterations;
-    if (status != SN_OK) fail(SN_SOLVER, "Helmholtz photoionization multigrid did not converge");
+    if (status != SN_OK) {
+      char buffer[96];
+      std::snprintf(buffer, sizeof buffer, "%.3e after %d iterations (tolerance %.1e)", residual, iterations,
+                    photo_tolerance_);
+      fail(SN_SOLVER, std::string("Helmholtz photoionization multigrid did not converge: ") + buffer);
+    }
   }
   double largest = 0.;
   int nonfinite = 0;
@@ -929,6 +947,11 @@ void Engine::prepare_transport() {
       coefficient_area_, volume_, distance_, gain_.data(),
       advection_.data(), diffusion_.data(), absorption_.data(), &transport_max, &diffusion_max);
   if (status != SN_OK) fail(status, "nonfinite transport face coefficients");
+  // 法線勾配0の平板面: 流束 = 面の速度 × 気体側セルの密度（流入も許す）、拡散流束は0。
+  for (index_t f : plate_faces_) {
+    const double outward = low_gas_[f] ? face_velocity_[f] : -face_velocity_[f];
+    absorption_[f] = coefficient_area_[f]*outward;
+  }
   transport_limit_ = transport_max > 0. ? 1./transport_max : INF;
   diffusion_limit_ = diffusion_max > 0. ? 1./diffusion_max : INF;
   // イオンのドリフト（_prepare_ions）
@@ -943,7 +966,7 @@ void Engine::prepare_transport() {
       const double field = face_field_[f]*ion_field_scale_;
       if (!std::isfinite(field)) fail(SN_NONFINITE, "nonfinite face field for ion drift");
       double value = mobility*field*area_[f]*((lg || hg) ? 1. : 0.);
-      if (lg != hg && ((lg && value < 0.) || (hg && value > 0.))) value = 0.;
+      if (lg != hg && !plate_neumann_[f] && ((lg && value < 0.) || (hg && value > 0.))) value = 0.;
       flow[f] = value;
     }
     std::vector<double> outflow(n_, 0.);
@@ -1192,7 +1215,11 @@ bool Engine::try_step(double dt, std::string& reason) {
     std::vector<double> net(n_, 0.);
     for (index_t f = 0; f < nf_; ++f) {
       const index_t lo = low_[f], hi = high_[f];
-      const double left = lo >= 0 ? d[lo] : 0., right = hi >= 0 ? d[hi] : 0.;
+      double left = lo >= 0 ? d[lo] : 0., right = hi >= 0 ? d[hi] : 0.;
+      if (plate_neumann_[f]) {  // 外側の密度 = 気体側セルの密度
+        if (!low_gas_[f]) left = right;
+        if (!high_gas_[f]) right = left;
+      }
       const double flux = flow[f]*(flow[f] > 0. ? left : right);
       if (lo >= 0) net[lo] += -flux;
       if (hi >= 0) net[hi] += flux;

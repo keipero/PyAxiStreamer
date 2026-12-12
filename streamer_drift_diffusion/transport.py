@@ -97,7 +97,8 @@ class ElectronTransport:
     >>> float(losses.sum())
     0.0
     """
-    def __init__(self, state, spacing, *, gas_density=None, avalanche_flux=False):
+    def __init__(self, state, spacing, *, gas_density=None, avalanche_flux=False,
+                 plate_neumann=False):
         """共有格子から、固定の面分類・距離・境界写しの対応を準備する。
 
         Parameters
@@ -106,6 +107,8 @@ class ElectronTransport:
             共有格子と計算配列。中心配列は(nr,nz)、面配列は方向別の全面形状。
         spacing : float
             セル幅 [m]。共有格子のspacingに一致させる。
+        plate_neumann : bool, optional
+            Trueなら接地平板に接する面で電子・イオンを法線勾配0にする（plate_species_neumann）。
 
         Raises
         ------
@@ -155,6 +158,12 @@ class ElectronTransport:
         self._unit_gain = np.ones(grid.area.size)
         self.boundary_gain = self._unit_gain
         absorbing = self.boundary & (self._coefficient_area > 0.)
+        # 接地平板の面（法線勾配0にする場合）。外側の密度を気体側セルと同じとみなす。
+        plate = absorbing & (grid.boundary_kind == 1) if plate_neumann else np.zeros_like(absorbing)
+        self.plate_neumann = plate
+        self._plate_faces = np.flatnonzero(plate)
+        self._plate_gas = np.where(self.low_gas, grid.low, grid.high)[self._plate_faces]
+        absorbing &= ~plate
         self._absorbing = np.flatnonzero(absorbing)
         donor = np.where(self.low_gas, grid.low, grid.high)[self._absorbing]
         self._absorbing_donor = donor
@@ -231,6 +240,12 @@ class ElectronTransport:
             grid.low, grid.high, self.low_gas, self.high_gas, self.interior,
             self._coefficient_area, self._volume, self.distance, self.boundary_gain,
         )
+        if self._plate_faces.size:
+            # 法線勾配0: 流束 = 面の速度 × 気体側セルの密度（流入も許す）、拡散流束は0。
+            faces = self._plate_faces
+            outward = np.where(self.low_gas[faces], speed[faces], -speed[faces])
+            self.boundary_rates = self.boundary_rates.copy()
+            self.boundary_rates[faces] = self._coefficient_area[faces]*outward
         self.transport_limit = 1./transport_max if transport_max > 0. else math.inf
         self.diffusion_limit = 1./diffusion_max if diffusion_max > 0. else math.inf
         self._prepare_ions(state)
@@ -255,6 +270,7 @@ class ElectronTransport:
 
         イオンは速度 sign(電荷)·μ·E で一次風上に移流し、拡散は無視する。
         気体に接する境界面では気体からの流出だけを許し、流入は0とする（吸収境界）。
+        plate_neumannの接地平板の面だけは流入も許す（外側の密度＝気体側セルの密度）。
         """
         grid = self.grid
         flows, maximum = [], 0.
@@ -265,6 +281,7 @@ class ElectronTransport:
             for name, charge, mobility in state.ion_mobilities:
                 flow = np.sign(charge) * mobility * field * grid.area * (self.low_gas | self.high_gas)
                 inflow = self.boundary & ((self.low_gas & (flow < 0.)) | (self.high_gas & (flow > 0.)))
+                inflow &= ~self.plate_neumann
                 flow[inflow] = 0.
                 outflow = grid.sum_faces(np.maximum(flow, 0.), np.maximum(-flow, 0.))
                 maximum = max(maximum, float(np.max((outflow / grid.volume)[self.gas])))
@@ -333,6 +350,10 @@ class ElectronTransport:
         for name, flow in self.ion_flows:
             density = getattr(state, name)
             low, high = grid.adjacent(density)
+            if self._plate_faces.size:
+                ghost = density.ravel(order="F")[self._plate_gas]
+                low[self._plate_faces] = np.where(self.low_gas[self._plate_faces], low[self._plate_faces], ghost)
+                high[self._plate_faces] = np.where(self.high_gas[self._plate_faces], high[self._plate_faces], ghost)
             flux = flow * np.where(flow > 0., low, high)
             updated = (density + dt * grid.sum_faces(-flux, flux) / grid.volume) * self.gas
             if not np.all(np.isfinite(updated)):

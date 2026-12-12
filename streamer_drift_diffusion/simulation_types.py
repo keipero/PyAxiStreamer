@@ -71,6 +71,9 @@ class SimulationConfig:
         基準幅dtに対応する背景の密度加算量 [m⁻³]。実際はactual_dt/dtを掛けて供給する。
     poisson_tolerance : float, optional
         max|Aφ-b|/max|b| の許容値。旧SOR更新量とは異なる。
+    photoionization_tolerance : float, optional
+        C++エンジン（native_core）で光電離の3項Helmholtz方程式を反復で解くときの
+        max|Ax-b|/max|b| の許容値。既定1e-10。Python版はLU分解なので使わない。
     adaptive_timestep : bool, optional
         共通ループで刻み幅の選択・再試行だけを切り替える。
     t_end : float, optional
@@ -128,6 +131,11 @@ class SimulationConfig:
         流れ込む一次元の定常解と一致し、α·Δ > 1 でもセル内の電子が数値的に増え続けない
         （一次風上の流出 v·n では α·Δ > 1 で定常解がない）。陽的な刻みの上限にも同じ係数を入れる。
         既定Falseは従来の v·n。
+    plate_species_neumann : bool, optional
+        Trueなら、接地平板（z = 0）に接する面で電子とイオンを法線勾配0（Neumann）にする。
+        平板の外側の密度を内側の気体セルと同じとみなし、面の速度で一次風上の流束を流す。
+        平板から離れる向きの流れでは流入になり、陰極の前で電子が補われる（Komuro らの境界条件）。
+        拡散流束は0。既定Falseは吸収境界（流出だけ）。
     electrode_cut_cell : bool, optional
         Trueなら、Poissonの行列と面の法線電場で、気体セルと針（電極セル）の間の面の距離を
         「気体セル中心から面までの半セル幅」ではなく「両中心を結ぶ線が真の双曲面と交わる点までの距離」
@@ -199,6 +207,7 @@ class SimulationConfig:
     sz0: float = 100e-6 # 初期電子密度の軸方向の広がり [m]
     background_ionization: float = 1e13 # 基準幅dtの密度加算量。実際はactual_dt/dtを掛ける。
     poisson_tolerance: float = 1e-10 # max|Aφ-b|/max|b| の許容値。旧SOR更新量とは異なる。
+    photoionization_tolerance: float = 1e-10  # C++エンジンの光電離Helmholtz反復の許容値
     adaptive_timestep: bool = False # 共通ループで刻み幅の選択・再試行だけを切り替える。
     t_end: float = 5.001e-9 # 両モード共通の終了時刻 [s]
     dt_max: float | None = None # 適応刻みの上限 [s]。Noneならdtを使用。
@@ -222,6 +231,7 @@ class SimulationConfig:
     electrode_contact_radius: float | None = None  # 上端で電極電位に固定する半径 [m]。Noneは自動
     reaction_buffer_height: float = 0.0  # 上端の反応停止層の厚さ [m]
     electrode_avalanche_flux: bool = False  # 吸収面の電子流出にセル内のなだれ増倍 x/(1-e^-x) を含める
+    plate_species_neumann: bool = False  # 接地平板で電子・イオンを法線勾配0にする（流入も許す）
     electrode_cut_cell: bool = False  # Poisson・面電場で針の境界を真の双曲面の位置に置く（Shortley–Weller）
     analytic_laplace_field: bool = False  # 解析Laplace電場＋数値空間電荷電場に分ける
     grid_stretch_ratio: float = 1.0  # 等間隔帯の外でセル幅をセルごとに何倍にするか（1以上）

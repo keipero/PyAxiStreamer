@@ -115,6 +115,7 @@ class NativeEngine:
             "e_over_eps": config.elementary_charge/config.vacuum_permittivity,
             "elementary_charge": config.elementary_charge, "split": float(split),
             "poisson_tolerance": config.poisson_tolerance,
+            "photo_tolerance": config.photoionization_tolerance,
             "semi_implicit": float(config.semi_implicit_field),
             "background_ionization": config.background_ionization, "config_dt": config.dt,
             "nitrogen_fraction": config.nitrogen_fraction, "oxygen_fraction": config.oxygen_fraction,
@@ -157,6 +158,7 @@ class NativeEngine:
             "face_mobility": grid.pack_faces(state.mobility_r, state.mobility_z),
             "absorbing_faces": transport._absorbing, "absorbing_donor": transport._absorbing_donor,
             "absorbing_sign": transport._absorbing_sign, "absorbing_width": transport._absorbing_width,
+            "plate_neumann": transport.plate_neumann,
         }
         for name, value in scalars.items():
             self._call("sn_engine_set_scalar", name.encode(), float(value))

@@ -65,7 +65,8 @@ def validate_config(config):
         raise ValueError("dt_cfl_number must be in (0, 1]")
     # Python版で追加: 幅ゼロ・無効な反復条件による計算不能を初期化時に検出。
     for name in ("delta", "temperature", "sr0", "sz0", "cathode_radius", "dt",
-                 "gas_constant", "vacuum_permittivity", "poisson_tolerance", "electrode_gap"):
+                 "gas_constant", "vacuum_permittivity", "poisson_tolerance", "photoionization_tolerance",
+                 "electrode_gap"):
         value = getattr(config, name)
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be finite and positive")

@@ -47,11 +47,10 @@ class NativeEngineTests(unittest.TestCase):
         from streamer_drift_diffusion.native_engine import NativeEngine
         python, engine_state = initialize_simulation(config), initialize_simulation(config)
         density = molecular_density(config)
-        avalanche = config.electrode_avalanche_flux
-        transport = ElectronTransport(python, config.delta, gas_density=density, avalanche_flux=avalanche)
-        engine = NativeEngine(engine_state, config, ElectronTransport(engine_state, config.delta,
-                                                                      gas_density=density,
-                                                                      avalanche_flux=avalanche))
+        options = dict(gas_density=density, avalanche_flux=config.electrode_avalanche_flux,
+                       plate_neumann=config.plate_species_neumann)
+        transport = ElectronTransport(python, config.delta, **options)
+        engine = NativeEngine(engine_state, config, ElectronTransport(engine_state, config.delta, **options))
         self.addCleanup(engine.close)
         time = 0.
         largest_factor = 0.
@@ -138,6 +137,21 @@ class NativeEngineTests(unittest.TestCase):
         self.assertGreater(float(np.abs(transport.boundary_gain - 1.).max()), .1)  # 試験用の表では付着が勝ち g < 1
         self.compare_steps(config, field_tolerance=1e-11, density_tolerance=1e-11)
 
+    def test_plate_species_neumann(self):
+        config = replace(self.config, plate_species_neumann=True, electrode_avalanche_flux=True,
+                         initial_uniform_density=1e16)
+        # 平板で電子・負イオンが流入する（流出数が負になる）条件であることを確かめる。
+        state = initialize_simulation(config)
+        transport = ElectronTransport(state, config.delta, gas_density=molecular_density(config),
+                                      plate_neumann=True)
+        prepare_step(state, config, 0., verbose=False)
+        transport.prepare(state)
+        faces = transport._plate_faces
+        self.assertGreater(faces.size, 0)
+        self.assertTrue(np.any(transport.boundary_rates[faces] < 0.))
+        # 密度が高いと微量種 O3- の相対差が 1e-10 程度になる（平板の条件を切っても同じ大きさ）。
+        self.compare_steps(config, field_tolerance=1e-11, density_tolerance=3e-10)
+
     def test_electrode_cut_cell(self):
         config = replace(self.config, analytic_laplace_field=True, laplace_flux_boundaries="outer",
                          electrode_cut_cell=True, electrode_avalanche_flux=True)
@@ -188,6 +202,22 @@ class NativeEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             NativeEngine(state, config, ElectronTransport(state, config.delta,
                                                           gas_density=molecular_density(config)))
+
+    def test_photoionization_tolerance(self):
+        from streamer_drift_diffusion.native_engine import NativeEngine
+        density = molecular_density(self.config)
+        # 緩めた許容値でも Python 版（LU）との差はその程度に収まる。
+        self.compare_steps(replace(self.config, photoionization_tolerance=1e-8), steps=2,
+                           field_tolerance=1e-7, density_tolerance=1e-7)
+        # 届かない許容値では、残差と反復回数を書いたエラーになる。
+        config = replace(self.config, photoionization_tolerance=1e-30)
+        state = initialize_simulation(config)
+        engine = NativeEngine(state, config, ElectronTransport(state, config.delta, gas_density=density))
+        self.addCleanup(engine.close)
+        with self.assertRaisesRegex(RuntimeError, r"photoionization multigrid did not converge: .*e-.* after"):
+            engine.prepare(0., config.voltage, None)
+        with self.assertRaises(ValueError):
+            initialize_simulation(replace(self.config, photoionization_tolerance=0.))
 
 
 if __name__ == "__main__":

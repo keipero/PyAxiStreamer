@@ -141,6 +141,32 @@ class MultigridTests(unittest.TestCase):
         mg = native.Multigrid(grid, conductance, poisson.diagonal*grid.volume, gas)
         assert_array_equal(mg.solve(np.zeros(grid.n_cells), np.ones(grid.n_cells)), 0.)
 
+    def test_nonfinite_rhs_is_reported(self):
+        # 最大値の計算が NaN を無視すると、NaN の解を「収束」として返してしまう。
+        grid, gas, poisson, conductance = self.system(stretched(nr=48, nz=64, radial_uniform_cells=20,
+                                                                axial_uniform_cells=(20, 44)))
+        mg = native.Multigrid(grid, conductance, poisson.diagonal*grid.volume, gas)
+        rhs = np.where(gas, 1., 0.).ravel(order="F")*grid.volume.ravel(order="F")
+        rhs[100] = np.nan
+        with self.assertRaises(FloatingPointError):
+            mg.solve(rhs)
+
+    def test_unreachable_tolerance_keeps_best_solution(self):
+        # 丸め誤差より厳しい許容値では柔軟 CG の漸化式が崩れて残差が増え続ける。最良の解から出直し、
+        # 収束しなくても発散した解ではなく最良の解と有限の残差を残して失敗を報告する。
+        config = stretched(nr=48, nz=64, radial_uniform_cells=20, axial_uniform_cells=(20, 44))
+        grid, gas, poisson, conductance = self.system(config)
+        diagonal = poisson.diagonal*grid.volume
+        matrix = grid.conductance_matrix(conductance, diagonal.ravel(order="F"))
+        mg = native.Multigrid(grid, conductance, diagonal, gas, poisson.boundary_rate)
+        rng = np.random.default_rng(5)
+        rhs = np.where(gas, rng.standard_normal(grid.shape), 0.).ravel(order="F")*grid.volume.ravel(order="F")
+        expected = spsolve(matrix.tocsc(), rhs)
+        with self.assertRaises(RuntimeError):
+            mg.solve(rhs, tolerance=1e-30, max_iterations=400)
+        self.assertTrue(np.isfinite(mg.residual))
+        self.assertLessEqual(mg.residual, 1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()
