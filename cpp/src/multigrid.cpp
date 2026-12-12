@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 #ifdef _OPENMP
 #include <omp.h>
@@ -13,17 +14,23 @@ namespace {
 
 constexpr index_t COARSEST_CELLS = 256;
 
+// 最大絶対値。非有限値が一つでもあれば NaN を返す（std::max は NaN を無視するので別に数える）。
 double max_abs(const double* v, index_t n) {
   double result = 0.;
+  int bad = 0;
 #pragma omp parallel
   {
     double local = 0.;
-#pragma omp for schedule(static)
-    for (index_t k = 0; k < n; ++k) local = std::max(local, std::abs(v[k]));
+#pragma omp for reduction(|: bad) schedule(static)
+    for (index_t k = 0; k < n; ++k) {
+      const double a = std::abs(v[k]);
+      if (!std::isfinite(a)) bad |= 1;
+      else if (a > local) local = a;
+    }
 #pragma omp critical(sn_mg_max)
     result = std::max(result, local);
   }
-  return result;
+  return bad ? std::numeric_limits<double>::quiet_NaN() : result;
 }
 
 double dot(const double* a, const double* b, index_t n) {
@@ -118,7 +125,7 @@ Multigrid::Multigrid(index_t nr, index_t nz, const double* cr, const double* cz,
       std::vector<double>().swap(*v);
     }
   }
-  for (std::vector<double>* v : {&r_, &z_, &p_, &q_, &r_old_}) v->assign(n, 0.);
+  for (std::vector<double>* v : {&r_, &z_, &p_, &q_, &r_old_, &best_}) v->assign(n, 0.);
 }
 
 void Multigrid::build_transfer(const std::vector<double>& fine_centers,
@@ -585,27 +592,63 @@ int Multigrid::solve(const double* b, double* x, double tolerance, int max_itera
     return SN_OK;
   }
   // 単精度の前処理は厳密には線形・対称でないので、Polak-Ribière 型の柔軟 CG を使う。
+  // 許容値が倍精度の丸め誤差の下限に近いと、漸化式が崩れて残差が増え始めることがある。
+  // 最良の解を保持し、破綻（非有限・pq <= 0）、増大（最良の DIVERGE 倍）、停滞（STALL 回改善なし）で
+  // 最良の解から真の残差で出直す（最大 MAX_RESTARTS 回）。
+  // CG は残差の最大値を単調に減らすとは限らず、局在した右辺（光電離の源など）では最初の数回で
+  // 一時的に 10 倍以上になることがある。発散の判定はそれより十分大きい倍率にする。
+  constexpr double DIVERGE = 1e4;
+  constexpr int STALL = 20, MAX_RESTARTS = 3;
+  double* best = best_.data();
+  std::copy(x, x + n, best);
+  double best_residual = residual;
+  int since_best = 0, restarts = 0;
   precondition();
   std::copy(z, z + n, p);
   double rz = dot(r, z, n);
   for (int k = 1; k <= max_iterations; ++k) {
-    apply(p, q);
-    const double alpha = rz/dot(p, q, n);
-#pragma omp parallel for schedule(static)
-    for (index_t m = 0; m < n; ++m) {
-      x[m] += alpha*p[m];
-      r_old[m] = r[m];
-      r[m] -= alpha*q[m];
-    }
     *iterations = k;
-    residual = max_abs(r, n)/scale;
-    if (!std::isfinite(residual)) return SN_NONFINITE;
-    if (residual <= tolerance) {
-      residual = true_residual();  // 漸化式の残差のずれを確かめる
-      if (residual <= tolerance) {
-        *relative_residual = residual;
-        return SN_OK;
+    apply(p, q);
+    const double pq = dot(p, q, n);
+    const double alpha = rz/pq;
+    bool broken = !(std::isfinite(alpha) && pq > 0.);
+    if (!broken) {
+#pragma omp parallel for schedule(static)
+      for (index_t m = 0; m < n; ++m) {
+        x[m] += alpha*p[m];
+        r_old[m] = r[m];
+        r[m] -= alpha*q[m];
       }
+      residual = max_abs(r, n)/scale;
+      broken = !std::isfinite(residual);
+    }
+    if (!broken) {
+      if (residual <= tolerance) {
+        residual = true_residual();  // 漸化式の残差のずれを確かめる
+        if (residual <= tolerance) {
+          *relative_residual = residual;
+          return SN_OK;
+        }
+      }
+      if (residual < best_residual) {
+        best_residual = residual;
+        std::copy(x, x + n, best);
+        since_best = 0;
+      } else {
+        ++since_best;
+      }
+    }
+    if (broken || residual > DIVERGE*best_residual || since_best >= STALL) {
+      if (restarts == MAX_RESTARTS) break;
+      ++restarts;
+      std::copy(best, best + n, x);
+      residual = true_residual();
+      best_residual = residual;
+      since_best = 0;
+      precondition();
+      std::copy(z, z + n, p);
+      rz = dot(r, z, n);
+      continue;
     }
     precondition();
     double rz_new = 0., overlap = 0.;
@@ -619,6 +662,7 @@ int Multigrid::solve(const double* b, double* x, double tolerance, int max_itera
 #pragma omp parallel for schedule(static)
     for (index_t m = 0; m < n; ++m) p[m] = z[m] + beta*p[m];
   }
+  std::copy(best, best + n, x);
   *relative_residual = true_residual();
   return *relative_residual <= tolerance ? SN_OK : SN_SOLVER;
 }

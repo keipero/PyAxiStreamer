@@ -304,7 +304,8 @@ def timestep_limits(state, config, *, transport=None):
     (True, 0)
     """
     transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config),
-                          avalanche_flux=config.electrode_avalanche_flux)
+                          avalanche_flux=config.electrode_avalanche_flux,
+                          plate_neumann=config.plate_species_neumann)
                  if transport is None else transport)
     transport.prepare(state)
     return select_timestep({"cfl": config.dt_cfl_number*transport.transport_limit,
@@ -399,7 +400,8 @@ def advance_density(state, config, dt, *, transport=None, prepared=False):
     from .reactions import apply_reactions
 
     transport = (ElectronTransport(state, config.delta, gas_density=molecular_density(config),
-                          avalanche_flux=config.electrode_avalanche_flux)
+                          avalanche_flux=config.electrode_avalanche_flux,
+                          plate_neumann=config.plate_species_neumann)
                  if transport is None else transport)
     if not prepared:
         transport.prepare(state)

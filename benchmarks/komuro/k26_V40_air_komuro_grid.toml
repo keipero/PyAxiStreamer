@@ -1,0 +1,34 @@
+# k26_V25_air_komuro_grid.toml と同じ（論文の 256 × 1792 格子）で、ピーク電圧だけを 40 kV にした計算。
+# 軸方向は針先と平板の近くで 1 µm・ギャップ中央 10 µm、径方向は軸上 2.5 µm から 200 µm、高さ 18 mm・半径 7.9 mm。
+# それ以外は k26_V25_air_10um_tall_rx_av_cut（元の係数）と同じで、時刻 0 から通して計算する。
+#   python benchmarks/komuro/make_komuro_grid.py benchmarks/komuro/grid_komuro_1792x256.npz
+nr = 256
+nz = 1792
+delta = 1.000166439e-06
+grid_faces_file = "benchmarks/komuro/grid_komuro_1792x256.npz"
+electrode_gap = 13e-3
+cathode_radius = 500e-6
+z0 = 12.9e-3
+sr0 = 1e-4
+sz0 = 1e-4
+nmax = 0.0
+background_ionization = 0.0
+voltage_mode = "impulse"
+impulse_peak_voltage = 40000.0
+voltage_waveform_file = "benchmarks/komuro/waveform_V40_rise7.9_width35.txt"
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_5000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+reaction_buffer_height = 0.0
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 14e-9
+output_interval = 0.1e-9
+laplace_flux_boundaries = "outer"
+photoionization_efficiency = 0.01
+initial_uniform_density = 5e9
+analytic_laplace_field = true
+electrode_avalanche_flux = true
+electrode_cut_cell = true
+semi_implicit_field = true
+native_core = true

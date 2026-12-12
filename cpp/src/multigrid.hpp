@@ -97,7 +97,7 @@ class Multigrid {
   std::vector<double> diag_, cr_, cz_;  // 倍精度の細格子行列（CG の行列積用）
   std::vector<Level> levels_;
   std::vector<double> coarse_factor_;  // 最粗レベルの密 Cholesky 分解（下三角、行優先）
-  std::vector<double> r_, z_, p_, q_, r_old_;  // 柔軟 PCG の作業配列
+  std::vector<double> r_, z_, p_, q_, r_old_, best_;  // 柔軟 PCG の作業配列（best_ は最良の解）
 };
 
 }  // namespace sn
