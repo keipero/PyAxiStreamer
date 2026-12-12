@@ -1,6 +1,9 @@
 """小室らの格子（Nz × Nr = 1792 × 256）を再現した面座標の .npz を作る。
 
-    python benchmarks/komuro/make_komuro_grid.py 出力.npz
+    python benchmarks/komuro/make_komuro_grid.py 出力.npz [--gap m --height m --radius m --nz N]
+
+既定は論文の格子。--gap などを変えると、電極近くと中央のセル幅は同じまま、ギャップ・高さ・半径・
+軸方向セル数だけを変えた格子を作る（短いギャップでの試験用）。
 
 Komuro et al 2026 (J. Phys. D 59 375202) は「ギャップ 13 mm、256（径）× 1792（軸）の不等間隔格子」
 とだけ書き、刻みの分布は Komuro et al 2012 (J. Phys. D 45 265201) の同じ格子数の説明に従う:
@@ -13,7 +16,7 @@ Komuro et al 2026 (J. Phys. D 59 375202) は「ギャップ 13 mm、256（径）
 - 径方向: 軸から 2.5 µm の等間隔、その外を比 RADIAL_RATIO で 200 µm まで広げ、以後 200 µm。
   半径が 8 mm に最も近くなる等間隔セル数を選ぶ。
 """
-import sys
+import argparse
 
 import numpy as np
 
@@ -25,7 +28,7 @@ AXIAL_CELLS_TRANSITION = 116      # 1 µm → 10 µm に使うセル数（比 10
 RADIAL_RATIO = 1.04
 
 
-def axial_widths():
+def axial_widths(GAP=GAP, HEIGHT=HEIGHT, NZ=NZ):
     q = (DZ_GAP/DZ_MIN)**(1/AXIAL_CELLS_TRANSITION)
     ramp = DZ_MIN*q**np.arange(AXIAL_CELLS_TRANSITION)
     middle = int(round((GAP - 2*ramp.sum())/DZ_GAP))
@@ -42,7 +45,7 @@ def axial_widths():
     return np.concatenate((gap, gap[-1]*ratio**np.arange(1, above + 1)))
 
 
-def radial_widths():
+def radial_widths(RADIUS=RADIUS):
     best = None
     for core in range(1, NR):
         stretch = np.minimum(DR_MIN*RADIAL_RATIO**np.arange(1, NR - core + 1), DR_MAX)
@@ -53,9 +56,17 @@ def radial_widths():
 
 
 if __name__ == "__main__":
-    dz, dr = axial_widths(), radial_widths()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output")
+    parser.add_argument("--gap", type=float, default=GAP)
+    parser.add_argument("--height", type=float, default=HEIGHT)
+    parser.add_argument("--radius", type=float, default=RADIUS)
+    parser.add_argument("--nz", type=int, default=NZ)
+    args = parser.parse_args()
+    GAP = args.gap
+    dz, dr = axial_widths(args.gap, args.height, args.nz), radial_widths(args.radius)
     z_faces, r_faces = np.concatenate(([0.], np.cumsum(dz))), np.concatenate(([0.], np.cumsum(dr)))
-    np.savez(sys.argv[1], r_faces=r_faces, z_faces=z_faces)
+    np.savez(args.output, r_faces=r_faces, z_faces=z_faces)
     tip = int(np.argmin(abs(z_faces - GAP)))
     print(f"axial: {dz.size} cells, height {z_faces[-1]*1e3:.3f} mm, tip face {tip} at {z_faces[tip]*1e3:.6f} mm,"
           f" dz min {dz.min()*1e6:.3f} um, gap max {dz[:tip].max()*1e6:.2f} um, top {dz[-1]*1e6:.1f} um")
