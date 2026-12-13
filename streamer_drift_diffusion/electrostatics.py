@@ -3,6 +3,7 @@ import math
 import numpy as np
 from scipy.sparse.linalg import splu
 
+from .grid import electrode_surface_height, electrode_surface_radius
 from .simulation_types import molecular_density
 from .voltage_waveforms import applied_voltage
 
@@ -45,17 +46,17 @@ def boundary_values(state, voltage):
     return result
 
 
-CUT_CELL_MINIMUM = .01  # 切断セルの距離の下限（中心間隔に対する比）
 
 
 def electrode_face_distances(grid, gas, config):
     """Poisson・面電場の離散化距離 [m] を返す。
 
     既定は grid.distances(gas)（気体間は中心間隔、境界は半セル幅）。config.electrode_cut_cell なら、
-    気体セルと電極セルの間の面だけ、気体セル中心から真の双曲面 (z/b)² - r²/(R b) = 1 までの、
-    両中心を結ぶ線に沿った距離にする。半径面では同じ z で r_s = sqrt(R b ((z/b)² - 1))、
-    軸方向面では同じ r で z_s = b sqrt(1 + r²/(R b))。距離は中心間隔の CUT_CELL_MINIMUM 倍から
-    中心間隔までに収める。
+    気体セルと電極セルの間の面だけ、気体セル中心から真の電極表面までの、両中心を結ぶ線に沿った
+    距離にする。半径面では同じ z での表面の半径（双曲面なら r_s = sqrt(R b ((z/b)² - 1))）、
+    軸方向面では同じ r での表面の高さ（双曲面なら z_s = b sqrt(1 + r²/(R b))）を使う
+    （electrode_shape="rod" では半球と円柱の表面）。距離は中心間隔の
+    config.electrode_cut_cell_minimum 倍から中心間隔までに収める。
 
     >>> from streamer_drift_diffusion import SimulationConfig, initialize_simulation
     >>> config = SimulationConfig(nr=8, nz=12, delta=1e-4, electrode_gap=1e-3, cathode_radius=2e-4,
@@ -70,7 +71,7 @@ def electrode_face_distances(grid, gas, config):
     distance = grid.distances(gas).copy()
     if not getattr(config, "electrode_cut_cell", False):
         return distance
-    b, rb = config.electrode_gap, config.cathode_radius*config.electrode_gap
+    minimum = getattr(config, "electrode_cut_cell_minimum", .01)
     radial, axial = grid.face_ids
     rh, zh = grid.rh, grid.zh
     # 半径面 (i, j) は低い側セル (i-1, j) と高い側 (i, j) の間。電極は r の小さい側にある。
@@ -80,9 +81,9 @@ def electrode_face_distances(grid, gas, config):
         lower_metal = ~gas[i-1] & gas[i]
         upper_metal = gas[i-1] & ~gas[i]
         for j in np.flatnonzero(lower_metal | upper_metal):
-            surface = math.sqrt(max(rb*((zh[j]/b)**2 - 1.), 0.))
+            surface = electrode_surface_radius(config, zh[j])
             d = rh[i] - surface if lower_metal[j] else surface - rh[i-1]
-            distance[faces[j]] = min(max(d, CUT_CELL_MINIMUM*span), span)
+            distance[faces[j]] = min(max(d, minimum*span), span)
     # 軸方向面 (k, m) は低い側セル (k, m-1) と高い側 (k, m) の間。電極は z の大きい側にある。
     for m in range(1, grid.shape[1]):
         faces = axial[:, m]
@@ -90,9 +91,9 @@ def electrode_face_distances(grid, gas, config):
         upper_metal = gas[:, m-1] & ~gas[:, m]
         lower_metal = ~gas[:, m-1] & gas[:, m]
         for k in np.flatnonzero(upper_metal | lower_metal):
-            surface = b*math.sqrt(1. + rh[k]**2/rb)
+            surface = electrode_surface_height(config, rh[k])
             d = surface - zh[m-1] if upper_metal[k] else zh[m] - surface
-            distance[faces[k]] = min(max(d, CUT_CELL_MINIMUM*span), span)
+            distance[faces[k]] = min(max(d, minimum*span), span)
     return distance
 
 
@@ -172,10 +173,18 @@ class PoissonSolver:
         (6, 6)
         """
         self.grid, self.gas = grid, gas.copy()
-        self.radial_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
-            config.electrode_gap, grid.radius, z) for z in grid.zh])
-        self.upper_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
-            config.electrode_gap, r, grid.height) for r in grid.rh])
+        shape = getattr(config, "electrode_shape", "hyperboloid")
+        rod = shape == "rod"
+        if shape in ("rod", "coaxial"):
+            # 円柱電極には解析的な電位がない。外周・上端は法線電場0にするので値は使わない。
+            # 同軸では外周が接地（0 V の Dirichlet）で、上下端は鏡映（法線電場0）。
+            self.radial_boundary = np.zeros(grid.shape[1])
+            self.upper_boundary = np.zeros(grid.shape[0])
+        else:
+            self.radial_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
+                config.electrode_gap, grid.radius, z) for z in grid.zh])
+            self.upper_boundary = np.array([hyperbolic_curve(1., config.cathode_radius,
+                config.electrode_gap, r, grid.height) for r in grid.rh])
         low, high = grid.adjacent(gas)
         self.flux_neumann_boundaries = config.flux_neumann_boundaries
         self.laplace_flux_boundaries = config.laplace_flux_boundaries
@@ -184,9 +193,10 @@ class PoissonSolver:
         self.flux_faces = np.zeros_like(low)
         self.laplace_gradient = np.zeros(grid.n_faces)
         outer, top = grid.face_ids[0][-1], grid.face_ids[1][:, -1]
-        if self.flux_neumann_boundaries:
+        if self.flux_neumann_boundaries or rod:
             self.insulating_faces[outer] = True
             self.insulating_faces[top] = True
+        self.insulating_faces |= grid.mirror_faces
         if self.laplace_flux_boundaries != "none":
             radius, height = grid.radius, grid.height
             self.flux_faces[outer] = True

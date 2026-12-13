@@ -43,7 +43,7 @@ class NativeEngineTests(unittest.TestCase):
                     fields=(0., 20., 50., 100., 200., 500., 1000., 2000., 5000., 20000.))
 
     def compare_steps(self, config, steps=6, field_tolerance=1e-9, density_tolerance=1e-7,
-                      implicit_dt=None):
+                      implicit_dt=None, component_scale=False):
         from streamer_drift_diffusion.native_engine import NativeEngine
         python, engine_state = initialize_simulation(config), initialize_simulation(config)
         density = molecular_density(config)
@@ -65,8 +65,16 @@ class NativeEngineTests(unittest.TestCase):
             engine.sync()
             with self.subTest(step=step, stage="prepare"):
                 for name in ("phi", "ex", "ey", "abs_e", "vex", "vey", "de"):
-                    self.assertLess(relative(getattr(python, name), getattr(engine_state, name)),
-                                    field_tolerance, name)
+                    expected_values, actual_values = getattr(python, name), getattr(engine_state, name)
+                    if component_scale and name in ("ex", "ey", "vex", "vey"):
+                        # 片方の成分がほぼ0のとき（同軸の z 成分など）は、両成分の最大値で割って比べる。
+                        pair = ("ex", "ey") if name in ("ex", "ey") else ("vex", "vey")
+                        scale = max(float(np.abs(getattr(python, other)).max()) for other in pair)
+                        difference = float(np.abs(expected_values - actual_values).max())
+                        error = difference/max(scale, 1e-300)
+                    else:
+                        error = relative(expected_values, actual_values)
+                    self.assertLess(error, field_tolerance, name)
                 self.assertLess(relative(python.reaction_rates, engine_state.reaction_rates), field_tolerance)
                 self.assertLess(relative(python.photoionization.rate, engine_state.photoionization.rate),
                                 field_tolerance)
@@ -159,6 +167,26 @@ class NativeEngineTests(unittest.TestCase):
                                != initialize_simulation(replace(config, electrode_cut_cell=False)).poisson.distance))
         self.compare_steps(config, field_tolerance=1e-11, density_tolerance=1e-11)
         self.compare_steps(self.semi_implicit_config(electrode_cut_cell=True), implicit_dt=5e-12)
+
+    def test_rod_electrode(self):
+        # 半球の先端を持つ円柱電極（外周・上端の電位は法線電場0）。
+        config = replace(self.config, electrode_shape="rod", electrode_cut_cell=True,
+                         electrode_avalanche_flux=True, plate_species_neumann=True)
+        self.assertTrue(np.any(initialize_simulation(config).gas_mask
+                               != initialize_simulation(self.config).gas_mask))
+        # 総電位を直接解くので、電場の差は Poisson の許容誤差（1e-12）の数十倍、
+        # 微量種 O3- の相対差は test_plate_species_neumann と同じ程度になる。
+        self.compare_steps(config, field_tolerance=5e-11, density_tolerance=5e-10)
+        self.compare_steps(self.semi_implicit_config(electrode_shape="rod", electrode_cut_cell=True),
+                           implicit_dt=5e-12)
+
+    def test_coaxial_electrode(self):
+        # 同軸円筒（外周が接地、上下端は鏡映）。線の表面は格子の面と一致しないので切断セルも使う。
+        # 初期の塊を線の外まで広げて（sr0）、電場・密度が z 方向にも変わるようにする。
+        seed = dict(electrode_shape="coaxial", cathode_radius=1e-4, electrode_cut_cell=True, sr0=2e-4)
+        config = replace(self.config, electrode_avalanche_flux=True, plate_species_neumann=True, **seed)
+        self.compare_steps(config, field_tolerance=5e-11, density_tolerance=5e-10, component_scale=True)
+        self.compare_steps(self.semi_implicit_config(**seed), implicit_dt=5e-12, component_scale=True)
 
     def test_semi_implicit_electrode_avalanche_flux_run(self):
         config = self.semi_implicit_config(analytic_laplace_field=True, laplace_flux_boundaries="outer",

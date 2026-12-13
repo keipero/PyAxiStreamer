@@ -107,7 +107,7 @@ class NativeEngine:
         ion_mobility = np.zeros(n_species)
         for name, charge, mobility in state.ion_mobilities:
             ion_mobility[names.index(name)] = math.copysign(mobility, charge)
-        open_faces = boundary & (grid.boundary_kind == 2)
+        open_faces = boundary & (grid.boundary_kind == 2) & ~grid.mirror_faces
         conductance = grid.area/distance
         scalars = {
             "nr": grid.shape[0], "nz": grid.shape[1], "n_species": n_species,
@@ -152,7 +152,7 @@ class NativeEngine:
             "ion_mobility": ion_mobility,
             "photo_absorption": photo._absorption, "photo_amplitude": photo._weights,
             "photo_conductance": np.where(interior, conductance, 0.),
-            "photo_wall_rate": np.where(boundary & ~open_faces, conductance, 0.),
+            "photo_wall_rate": np.where(boundary & ~open_faces & ~grid.mirror_faces, conductance, 0.),
             "photo_open_area": grid.area*open_faces,
             "densities": self._densities(), "electron_losses": state.electron_losses,
             "face_mobility": grid.pack_faces(state.mobility_r, state.mobility_z),

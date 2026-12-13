@@ -1,0 +1,34 @@
+# 同軸円筒の実験（中心は直径 2 mm のステンレス線、中心から GND まで 30 mm）の「下限側」の模擬。
+# electrode_shape = "coaxial"：対称軸が線の軸で、線（半径 1 mm）に電圧、外側の円筒（半径 30 mm）が接地。
+# 上下端は鏡映で、線にそって一様（1 次元）。線の周りにストリーマがすき間なく並び、互いの電場を最大限に
+# 弱め合う極限で、円筒形の電離の波が外へ広がる。正極性、乾燥空気（N2:O2 = 80:20）、大気圧・室温、
+# 測定波形（ピーク 51.4 kV）。半径方向 10 µm の等間隔（線の表面と格子の面が一致し、切断セルは不要）。
+#   python benchmarks/experiment/make_coax_grid.py benchmarks/experiment/grid_coax1d_10um.npz
+#   python benchmarks/experiment/make_waveform.py "F3--50kV N2O2 80-20 accum500.csv" benchmarks/experiment/waveform_dryair_50kV.txt
+nr = 2907
+nz = 4
+delta = 1.0e-05
+grid_faces_file = "benchmarks/experiment/grid_coax1d_10um.npz"
+electrode_shape = "coaxial"
+cathode_radius = 1e-3
+nmax = 0.0
+background_ionization = 0.0
+initial_uniform_density = 5e9
+voltage_mode = "impulse"
+impulse_peak_voltage = 51405.0
+voltage_waveform_file = "benchmarks/experiment/waveform_dryair_50kV.txt"
+oxygen_fraction = 0.2
+nitrogen_fraction = 0.8
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_10000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+photoionization_efficiency = 0.01
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 16e-9
+output_interval = 0.1e-9
+poisson_tolerance = 1e-9
+electrode_avalanche_flux = true
+plate_species_neumann = true
+semi_implicit_field = true
+native_core = true

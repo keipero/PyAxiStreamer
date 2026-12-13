@@ -152,6 +152,7 @@ class ElectronTransport:
                 for face, source in ((lower, upper), (upper, lower)):
                     copy = self.boundary[face] & self.interior[source] & (grid.area[face] > 0.)
                     self._boundary_sources[face[copy]] = source[copy]
+        self._coefficient_area[grid.mirror_faces] = 0.  # 鏡映の境界は移流・拡散とも流れ0
         self._copy_faces = np.flatnonzero(self._boundary_sources >= 0)
         # 吸収面のなだれ係数（electrode_avalanche_flux）。面に垂直な気体側セルの幅を持つ。
         self.avalanche_flux = bool(avalanche_flux)

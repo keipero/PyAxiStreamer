@@ -85,6 +85,26 @@ def validate_config(config):
         raise ValueError("flux_neumann_boundaries and laplace_flux_boundaries are exclusive")
     if config.flux_neumann_boundaries and config.analytic_laplace_field:
         raise ValueError("flux_neumann_boundaries and analytic_laplace_field are exclusive")
+    if not 0 < config.electrode_cut_cell_minimum <= 1:
+        raise ValueError("electrode_cut_cell_minimum must be in (0, 1]")
+    if config.electrode_shape not in ("hyperboloid", "rod", "coaxial"):
+        raise ValueError("electrode_shape must be hyperboloid, rod or coaxial")
+    if config.electrode_shape == "rod" and (config.analytic_laplace_field
+                                            or config.laplace_flux_boundaries != "none"):
+        raise ValueError("electrode_shape rod has no analytic Laplace field; "
+                         "use analytic_laplace_field=False and laplace_flux_boundaries='none'")
+    protrusion, length = config.rod_protrusion_radius, config.rod_protrusion_length
+    if not (math.isfinite(protrusion) and math.isfinite(length) and protrusion >= 0 and length >= 0):
+        raise ValueError("rod_protrusion_radius and rod_protrusion_length must be finite and nonnegative [m]")
+    if protrusion > 0 and (config.electrode_shape != "rod" or protrusion >= config.cathode_radius or length <= 0):
+        raise ValueError("rod_protrusion_radius needs electrode_shape rod, a radius below cathode_radius "
+                         "and a positive rod_protrusion_length")
+    if protrusion == 0 and length > 0:
+        raise ValueError("rod_protrusion_length needs a positive rod_protrusion_radius")
+    if config.electrode_shape == "coaxial" and (config.analytic_laplace_field or config.flux_neumann_boundaries
+                                                or config.laplace_flux_boundaries != "none"):
+        raise ValueError("electrode_shape coaxial fixes its own boundaries; use analytic_laplace_field=False, "
+                         "flux_neumann_boundaries=False and laplace_flux_boundaries='none'")
     ratio = config.grid_stretch_ratio
     if not isinstance(ratio, Real) or isinstance(ratio, bool) or not math.isfinite(ratio) or ratio < 1.:
         raise ValueError("grid_stretch_ratio must be finite and >= 1")

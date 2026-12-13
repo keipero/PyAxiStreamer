@@ -76,10 +76,10 @@ class PhotoionizationSolver:
         low_gas, high_gas = grid.adjacent(self._gas)
         interior = low_gas & high_gas
         boundary = low_gas ^ high_gas
-        open_faces = boundary & (grid.boundary_kind == 2)
+        open_faces = boundary & (grid.boundary_kind == 2) & ~grid.mirror_faces
         conductance = grid.area / grid.distances(self._gas)
-        # 電極・接地面は半セル距離のゼロDirichlet、開放面は下のRobin条件。
-        wall = np.where(boundary & ~open_faces, conductance, 0.)
+        # 電極・接地面は半セル距離のゼロDirichlet、開放面は下のRobin条件、鏡映面は流れ0。
+        wall = np.where(boundary & ~open_faces & ~grid.mirror_faces, conductance, 0.)
         wall = grid.sum_faces(wall * low_gas, wall * high_gas).ravel(order="F")[self._mask]
         open_area = grid.area * open_faces
         half_cell = grid.distances(self._gas)

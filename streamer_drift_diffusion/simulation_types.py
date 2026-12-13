@@ -43,7 +43,23 @@ class SimulationConfig:
     nitrogen_fraction : float, optional
         窒素分率
     cathode_radius : float, optional
-        カソード半径 [m]
+        カソード半径 [m]。electrode_shape="rod" では円柱の半径（＝先端の半球の半径）、
+        "coaxial" では中心の線の半径。
+    electrode_shape : {"hyperboloid", "rod", "coaxial"}, optional
+        電極の形。既定"hyperboloid"は先端曲率半径 cathode_radius の回転双曲面
+        (z/b)² - r²/(R b) = 1（b = electrode_gap）。"rod" は半径 cathode_radius の円柱の先に
+        同じ半径の半球が付いた形で、先端は z = electrode_gap、円柱は上端まで続く。
+        "rod" には解析的な電位がないので、外周と上端の電位は法線電場0（Neumann）とし、
+        総電位を数値で解く。analytic_laplace_field、laplace_flux_boundaries とは併用できない。
+        粒子の境界は従来どおり（外周・上端は吸収）。
+        rod_protrusion_radius > 0 なら、先端に半径 rod_protrusion_radius の細い円柱＋半球の突起を付ける。
+        突起の先端が z = electrode_gap で、本体の半球の下端は rod_protrusion_length だけ上に移る。
+        "coaxial" は同軸円筒で、対称軸が中心の線の軸になる。半径 cathode_radius 以下が線（電圧を
+        掛ける電極）で全ての高さに延び、外周（領域の半径）が接地の外側円筒。下端 z = 0 と上端は
+        鏡映の境界で、電位・粒子・光電離とも法線方向の流れが0（線にそって一様な放電の一区間）。
+        外周の面は接地面（plate_species_neumann、流出の集計の区分も外周に移る）。
+        electrode_gap は使わない。線の表面が格子の面に一致すれば切断セルは要らない。
+        analytic_laplace_field、laplace_flux_boundaries、flux_neumann_boundaries とは併用できない。
     voltage : float, optional
         DCモードの電圧 [V]
     voltage_mode : {"dc", "impulse"}, optional
@@ -140,7 +156,12 @@ class SimulationConfig:
         Trueなら、Poissonの行列と面の法線電場で、気体セルと針（電極セル）の間の面の距離を
         「気体セル中心から面までの半セル幅」ではなく「両中心を結ぶ線が真の双曲面と交わる点までの距離」
         にする（Shortley–Weller の切断セル。面積・体積は変えない）。階段状の針の角で電位0の面が
-        ずれることによる電場の誤差を減らす。距離は中心間隔の1%を下限とする。接地面・外端は従来どおり。
+        ずれることによる電場の誤差を減らす。距離は中心間隔の electrode_cut_cell_minimum 倍を下限とする。
+        接地面・外端は従来どおり。
+    electrode_cut_cell_minimum : float, optional
+        切断セルの距離の下限（中心間隔に対する比、0より大きく1以下）。既定0.01。表面のごく近くに
+        中心がある気体セルでは面の電場が (φ−V)/d で大きく増幅されるため、電界が反転したときなどに
+        密度が発散することがある。0.1〜0.3 にすると安定し、そのセルだけ階段近似に寄る。
     analytic_laplace_field : bool, optional
         Trueなら電場を「双曲線電極の解析Laplace電場（面中心で解析微分）」と
         「電極・境界電圧0で解いた空間電荷電場」の和とする（Komuroらの φ = φ_L + φ_p）。
@@ -194,6 +215,7 @@ class SimulationConfig:
     oxygen_fraction: float = 0.2 # 酸素分率
     nitrogen_fraction: float = 0.8 # 窒素分率
     cathode_radius: float = 300e-6 # カソード半径 [m]
+    electrode_shape: Literal["hyperboloid", "rod", "coaxial"] = "hyperboloid"  # 電極の形（回転双曲面、半球の先端の円柱、同軸円筒）
     voltage: float = 4000.0 # DCモードの電圧 [V]
     voltage_mode: Literal["dc", "impulse"] = "dc" # 電圧モード（"dc" または "impulse"）
     impulse_peak_voltage: float = 5000.0 # インパルス電圧のピーク値 [V]
@@ -233,6 +255,9 @@ class SimulationConfig:
     electrode_avalanche_flux: bool = False  # 吸収面の電子流出にセル内のなだれ増倍 x/(1-e^-x) を含める
     plate_species_neumann: bool = False  # 接地平板で電子・イオンを法線勾配0にする（流入も許す）
     electrode_cut_cell: bool = False  # Poisson・面電場で針の境界を真の双曲面の位置に置く（Shortley–Weller）
+    electrode_cut_cell_minimum: float = 0.01  # 切断セルの距離の下限（中心間隔に対する比）
+    rod_protrusion_radius: float = 0.0  # rod の先端の突起の半径 [m]。0なら突起なし
+    rod_protrusion_length: float = 0.0  # 突起の先端から本体の半球の下端までの長さ [m]
     analytic_laplace_field: bool = False  # 解析Laplace電場＋数値空間電荷電場に分ける
     grid_stretch_ratio: float = 1.0  # 等間隔帯の外でセル幅をセルごとに何倍にするか（1以上）
     radial_uniform_cells: int | None = None  # 軸から幅deltaにする半径方向のセル数。Noneは全て等間隔

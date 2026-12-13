@@ -1,4 +1,5 @@
 """共有の円筒格子、全面の隣接関係・幾何係数・境界分類と有限体積行列。"""
+import math
 import numpy as np
 from scipy.sparse import coo_matrix
 
@@ -121,6 +122,9 @@ class CylindricalGrid:
         半径・軸方向の全面配列から面番号への対応表。
     boundary_kind : ndarray of int, shape (nfaces,)
         内部面0、接地面1、その他外部面2。実際の吸収面は気体マスクで別途判定する。
+        接地面は下端 z = 0 の平板（electrode_shape="coaxial" では外周の円筒）。
+    mirror_faces : ndarray of bool, shape (nfaces,)
+        鏡映の境界面（電位・粒子・光電離とも法線方向の流れ0）。"coaxial" の下端と上端だけTrue。
     r, z : ndarray
         各方向のセル下側境界 [m]。最終境界を含めない。
     rh, zh : ndarray
@@ -198,7 +202,12 @@ class CylindricalGrid:
             self.half_high[ids] = np.broadcast_to(upper.reshape(shape), ids.shape)
         exterior = ~(self.valid_low & self.valid_high)
         self.boundary_kind = np.where(exterior, 2, 0)
-        self.boundary_kind[axial[:, 0]] = 1
+        self.mirror_faces = np.zeros(self.n_faces, dtype=bool)
+        if getattr(config, "electrode_shape", "hyperboloid") == "coaxial":
+            self.boundary_kind[radial[-1]] = 1
+            self.mirror_faces[axial[:, 0]] = self.mirror_faces[axial[:, -1]] = True
+        else:
+            self.boundary_kind[axial[:, 0]] = 1
         self.areas = self.split_faces(self.area)
 
     def pack_faces(self, radial, axial):
@@ -450,6 +459,86 @@ class CylindricalGrid:
             shape=(size, size)).tocsc()
 
 
+def _rod_parts(config):
+    """rod の (先端の高さ b, 本体の半径 R, 本体の半球の中心, 突起の半径 p, 突起の半球の中心) を返す。"""
+    b, radius = config.electrode_gap, config.cathode_radius
+    protrusion = getattr(config, "rod_protrusion_radius", 0.)
+    length = getattr(config, "rod_protrusion_length", 0.) if protrusion > 0 else 0.
+    return b, radius, b + length + radius, protrusion, b + protrusion
+
+
+def electrode_metal(config, r, z):
+    """点 (r, z) [m] が電極の内部（表面を含む）なら True を返す（配列はブロードキャスト）。
+
+    "hyperboloid" は (z/b)² - r²/(R b) >= 1、"rod" は先端の半球の中心
+    z_c = b + R から半径 R の球の内部か、z >= z_c かつ r <= R の円柱（R = cathode_radius、
+    b = electrode_gap）。突起（rod_protrusion_radius = p > 0）があれば本体は
+    rod_protrusion_length = L だけ上がり（z_c = b + L + R）、中心 b + p の半径 p の球と、
+    その上の r <= p の円柱を加える。"coaxial" は全ての高さで r <= R の線。
+
+    >>> from streamer_drift_diffusion import SimulationConfig
+    >>> rod = SimulationConfig(electrode_shape="rod", electrode_gap=1e-3, cathode_radius=1e-4)
+    >>> electrode_metal(rod, np.array([0., 0., 1e-4, 1.01e-4]), np.array([.99e-3, 1.001e-3, 1.1e-3, 5e-3])).tolist()
+    [False, True, True, False]
+    >>> bump = SimulationConfig(electrode_shape="rod", electrode_gap=1e-3, cathode_radius=1e-4,
+    ...                         rod_protrusion_radius=2e-5, rod_protrusion_length=1e-4)
+    >>> electrode_metal(bump, np.array([0., 0., 3e-5, 3e-5]), np.array([.99e-3, 1.001e-3, 1.05e-3, 1.25e-3])).tolist()
+    [False, True, False, True]
+    """
+    b, radius = config.electrode_gap, config.cathode_radius
+    r, z = np.asarray(r, dtype=float), np.asarray(z, dtype=float)
+    shape = getattr(config, "electrode_shape", "hyperboloid")
+    if shape == "coaxial":
+        return (r <= radius) & (z == z)
+    if shape == "rod":
+        b, radius, center, protrusion, tip = _rod_parts(config)
+        metal = (r*r + (z - center)**2 <= radius*radius) | ((z >= center) & (r <= radius))
+        if protrusion > 0:
+            metal |= (r*r + (z - tip)**2 <= protrusion*protrusion) | ((z >= tip) & (r <= protrusion))
+        return metal
+    return (z/b)**2 - r*r/(radius*b) >= 1.
+
+
+def _cap_radius(z, center, radius):
+    """中心 center・半径 radius の半球＋円柱の、高さ z での表面の半径（表面がなければ 0）。"""
+    if z >= center:
+        return radius
+    return math.sqrt(max(radius*radius - (z - center)**2, 0.))
+
+
+def _cap_height(r, center, radius):
+    """中心 center・半径 radius の半球＋円柱の、半径 r での表面の下端の高さ（r > radius なら inf）。"""
+    if r > radius:
+        return math.inf
+    return center - math.sqrt(radius*radius - r*r)
+
+
+def electrode_surface_radius(config, z):
+    """高さ z [m] での電極表面の半径 [m]（表面がその高さになければ 0）。"""
+    b, radius = config.electrode_gap, config.cathode_radius
+    if getattr(config, "electrode_shape", "hyperboloid") == "coaxial":
+        return radius
+    if getattr(config, "electrode_shape", "hyperboloid") == "rod":
+        b, radius, center, protrusion, tip = _rod_parts(config)
+        surface = _cap_radius(z, center, radius)
+        # 本体と突起はどちらも軸から表面までが金属なので、和集合の表面は大きい方の半径。
+        return max(surface, _cap_radius(z, tip, protrusion)) if protrusion > 0 else surface
+    return math.sqrt(max(radius*b*((z/b)**2 - 1.), 0.))
+
+
+def electrode_surface_height(config, r):
+    """半径 r [m] での電極表面の下端の高さ [m]（rod・coaxial で r > 半径なら inf）。"""
+    b, radius = config.electrode_gap, config.cathode_radius
+    if getattr(config, "electrode_shape", "hyperboloid") == "coaxial":
+        return math.inf if r > radius else -math.inf
+    if getattr(config, "electrode_shape", "hyperboloid") == "rod":
+        b, radius, center, protrusion, tip = _rod_parts(config)
+        surface = _cap_height(r, center, radius)
+        # どちらも下端から上は全て金属なので、和集合の下端は低い方。
+        return min(surface, _cap_height(r, tip, protrusion)) if protrusion > 0 else surface
+    return b*math.sqrt(1. + r*r/(radius*b))
+
+
 def initialize_grid(config):
     """共有格子と、既存の計算・出力が参照する幾何配列を返す。
 
@@ -467,7 +556,7 @@ def initialize_grid(config):
     Notes
     -----
     幾何量はCylindricalGridから取得し、volume/sr/szはその配列への参照・ビュー。
-    気体マスクは双曲線電極の階段近似で、累積流出数は0から始める。
+    気体マスクは電極（electrode_shape）の階段近似で、累積流出数は0から始める。
     configの検査は呼出側のvalidate_config()が担当する。
 
     Examples
@@ -480,8 +569,7 @@ def initialize_grid(config):
     [0.0, 0.0, 0.0]
     """
     grid = CylindricalGrid(config)
-    gas = (grid.zh[None, :]/config.electrode_gap)**2 - grid.rh[:, None]**2 / (
-        config.cathode_radius*config.electrode_gap) < 1.
+    gas = ~electrode_metal(config, grid.rh[:, None], grid.zh[None, :])
     return dict(grid=grid, r=grid.r, z=grid.z, rh=grid.rh, zh=grid.zh,
                 dr=grid.dr, dz=grid.dz,
                 volume=grid.volume, sr=grid.areas[0][:-1], sz=grid.areas[1][:, :-1],
