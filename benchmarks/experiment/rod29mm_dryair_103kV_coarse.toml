@@ -1,0 +1,43 @@
+# 電圧の感度試験：rod29mm_dryair_50kV_coarse.toml から、波形の形はそのままでピークを 2 倍（102.8 kV）、光電離効率を 0.01 → 0.075、終了を 7 ns に変更。
+# 実験（同軸円筒、中心は直径 2 mm のステンレス線、中心から GND まで 30 mm）を針対平板で模擬する試験計算。
+# 電極は半径 1 mm の円柱＋半球の先端（electrode_shape = "rod"）、先端と平板の間隔 29 mm（線の表面から GND まで）。
+# 正極性、乾燥空気（N2:O2 = 80:20）、大気圧・室温。電圧は測定波形（ピーク 51.4 kV）。
+# 粗い格子（先端・平板 10 µm、中央 25 µm、径方向 15 µm から）で、まず挙動を確かめる。
+# 領域の上端は先端から 20 mm 上（上端の法線電場 0 による円柱側面の電場の強まりと、上端付近の放電を避ける）。
+# 電圧が下がると円柱表面の電場が反転し、粗い格子では表面のセルが発散する（約 10.4 ns）ので、10 ns で止める。
+#   python benchmarks/experiment/make_rod_grid.py benchmarks/experiment/grid_rod29mm_coarse.npz --above 20e-3 --dz-tip 10e-6 --dz-plate 10e-6 --dz-gap 25e-6 --dr-min 15e-6 --dr-max 800e-6 --ratio 1.05 --dz-above 400e-6
+#   python benchmarks/experiment/make_waveform.py "F3--50kV N2O2 80-20 accum500.csv" benchmarks/experiment/waveform_dryair_50kV.txt
+nr = 210
+nz = 1280
+delta = 9.996284113e-06
+grid_faces_file = "benchmarks/experiment/grid_rod29mm_coarse.npz"
+electrode_shape = "rod"
+electrode_gap = 29e-3
+cathode_radius = 1e-3
+z0 = 28.9e-3
+sr0 = 1e-4
+sz0 = 1e-4
+nmax = 0.0
+background_ionization = 0.0
+initial_uniform_density = 5e9
+voltage_mode = "impulse"
+impulse_peak_voltage = 102810.0  # 測定ピーク 51.4 kV の 2 倍
+voltage_waveform_file = "benchmarks/experiment/waveform_dryair_50kV.txt"
+oxygen_fraction = 0.2
+nitrogen_fraction = 0.8
+chemistry_table = "outputdata_coefficients/secondary_air_biagi_10000td_o2att.json"
+positive_ion_mobility = 2.2e-4
+negative_ion_mobility = 2.2e-4
+photoionization_efficiency = 0.075  # Zheleznyak の標準値
+reaction_buffer_height = 1e-3
+adaptive_timestep = true
+dt_max = 1e-12
+t_end = 7e-9  # 実験は 5〜7 ns で GND 到達
+output_interval = 0.1e-9
+poisson_tolerance = 1e-9
+electrode_avalanche_flux = true
+electrode_cut_cell = true
+electrode_cut_cell_minimum = 0.2  # 表面に近すぎる切断セルでの発散を防ぐ
+plate_species_neumann = true
+semi_implicit_field = true
+native_core = true
